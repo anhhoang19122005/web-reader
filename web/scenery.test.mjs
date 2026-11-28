@@ -3,7 +3,7 @@
 // every photo exists at Full HD or better, and every photo theme gets the halo on body text with light colours.
 // The halo is what keeps text readable over bright areas; there is no scrim, so no contrast ratio is guaranteed there.
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 
@@ -27,6 +27,12 @@ for (const [, id, body] of css.matchAll(/:root\[data-theme="([a-z]+)"\]\s*\{([^}
   for (const name of ["--foreground", "--muted", "--accent"]) {
     assert.ok(lum(hex(token(name))) >= 0.6, `${id}: ${name} ${token(name)} is too dark to read on a photo with a dark halo`);
   }
+}
+// Desktop and Wi-Fi play a looping video per landscape theme (SceneryBackdrop); keep each one light enough to stream.
+for (const id of themes) {
+  const video = fileURLToPath(new URL(`./public/scenery/video/${id}.mp4`, import.meta.url));
+  assert.ok(existsSync(video), `${id}: looping video missing`);
+  assert.ok(statSync(video).size <= 6 * 1024 * 1024, `${id}: video is over 6 MB`);
 }
 assert.ok(themes.length >= 6, `expected the six landscape themes, found ${themes.length}`);
 

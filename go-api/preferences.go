@@ -46,7 +46,7 @@ func validatePreferences(values map[string]json.RawMessage) (bson.M, bool) {
 		case "follow":
 			s, ok := value.(string)
 			valid = ok && slices.Contains([]string{"word", "sentence", "chunk", "off"}, s)
-		case "leaves", "moments", "weather":
+		case "motion", "leaves", "moments", "weather":
 			_, valid = value.(bool)
 		case "fontSize", "lineHeight", "columnWidth", "ambientVolume", "followLead":
 			n, ok := value.(float64)

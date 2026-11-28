@@ -2,9 +2,10 @@
 
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type CSSProperties } from "react";
-import { sceneGroups, sceneOptions, useAmbientSession, useReadingPreferences, useReaderSession, type Scene } from "../lib/reading-preferences";
+import { isPhotoTheme, sceneGroups, sceneOptions, useAmbientSession, useReadingPreferences, useReaderSession, type Scene } from "../lib/reading-preferences";
 import { scatter } from "../lib/scatter";
 import { BeastPortrait } from "./BeastPortraits";
+import { SceneryBackdrop } from "./SceneryBackdrop";
 import { closeAmbient, setAmbientGain, startAmbient, suspendAmbient } from "../lib/ambient-audio";
 import { useTtsSession } from "../lib/tts-session";
 import { ambientSounds, isAmbientSound } from "../lib/ambient-sounds";
@@ -12,7 +13,7 @@ import { ambientSounds, isAmbientSound } from "../lib/ambient-sounds";
 export function ReadingAtmosphere() {
   const path = usePathname();
   const inReader = path.startsWith("/reader/");
-  const { theme, leaves, scene, sound, ambientVolume, ready } = useReadingPreferences();
+  const { theme, motion, leaves, scene, sound, ambientVolume, ready } = useReadingPreferences();
   const enabled = useAmbientSession((s) => s.enabled);
   const speechPlaying = useTtsSession((s) => s.speechPlaying);
   const focus = useReaderSession((s) => s.focus);
@@ -58,7 +59,7 @@ export function ReadingAtmosphere() {
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", schedule); media.removeEventListener("change", schedule); };
   }, [leaves, focus]);
 
-  return <div className="atmosphere" aria-hidden="true">{scene !== "off" && !focus && <AtmosphereScene kind={scene} />}{leaves && !focus && leaf && <span key={leaf.id} className={`falling-leaf leaf-${leaf.side}`} onAnimationEnd={() => setLeaf(null)} />}</div>;
+  return <>{ready && motion && isPhotoTheme(theme) && <SceneryBackdrop theme={theme} />}<div className="atmosphere" aria-hidden="true">{scene !== "off" && !focus && <AtmosphereScene kind={scene} />}{leaves && !focus && leaf && <span key={leaf.id} className={`falling-leaf leaf-${leaf.side}`} onAnimationEnd={() => setLeaf(null)} />}</div></>;
 }
 
 const vars = (values: Record<string, string | number>) => values as CSSProperties;
@@ -107,7 +108,7 @@ function AtmosphereScene({ kind }: { kind: Exclude<Scene, "off"> }) {
 }
 
 export function AtmosphereControls() {
-  const { leaves, moments, weather, scene, sound, ambientVolume } = useReadingPreferences();
+  const { motion, leaves, moments, weather, scene, sound, ambientVolume } = useReadingPreferences();
   const enabled = useAmbientSession((s) => s.enabled);
   const [error, setError] = useState("");
   async function toggle() {
@@ -118,6 +119,7 @@ export function AtmosphereControls() {
     } catch { setError("Trình duyệt chưa cho phép phát âm nền. Hãy thử bật lại."); }
   }
   return <fieldset className="ambience-controls"><legend>Không gian đọc</legend>
+    <label className="toggle-label"><input type="checkbox" checked={motion} onChange={(e) => useReadingPreferences.setState({ motion: e.target.checked })} /> Nền phong cảnh chuyển động (video)</label>
     <label className="toggle-label"><input type="checkbox" checked={leaves} onChange={(e) => useReadingPreferences.setState({ leaves: e.target.checked })} /> Lá rơi nhẹ</label>
     <label className="toggle-label"><input type="checkbox" checked={moments} onChange={(e) => useReadingPreferences.setState({ moments: e.target.checked })} /> Hiệu ứng ở đoạn gay cấn</label>
     <label className="toggle-label"><input type="checkbox" checked={weather} onChange={(e) => useReadingPreferences.setState({ weather: e.target.checked })} /> Chữ chạy khi gặp từ thời tiết (mưa, gió, tuyết…)</label>
@@ -134,7 +136,7 @@ export function AtmosphereControls() {
       {ambientSounds.filter((item) => item.group === group).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
     </optgroup>)}</select></label>
     <label>Âm lượng nền <input aria-label="Âm lượng nền" type="range" min="0" max="0.3" step="0.01" value={ambientVolume} onChange={(e) => useReadingPreferences.setState({ ambientVolume: Number(e.target.value) })} /> {Math.round(ambientVolume * 100)}%</label>
-    <p className="subtle">Tự hạ âm khi giọng đọc phát. Hiệu ứng lá, nền động, thời tiết và đoạn gay cấn tuân theo cài đặt giảm chuyển động của thiết bị.</p>
+    <p className="subtle">Tự hạ âm khi giọng đọc phát. Hiệu ứng ảnh nền, lá, nền động, thời tiết và đoạn gay cấn tuân theo cài đặt giảm chuyển động của thiết bị.</p>
     {error && <p role="alert">{error}</p>}
   </fieldset>;
 }

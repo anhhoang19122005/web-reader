@@ -2,6 +2,7 @@ import localFont from "next/font/local";
 import type { Metadata, Viewport } from "next";
 import { Providers } from "./providers";
 import "./globals.css";
+import "./scenery-motion.css";
 
 const readerSerif = localFont({ src: "./fonts/SourceSerif4Variable-Roman.ttf", variable: "--font-reader-serif", display: "swap", weight: "200 900" });
 export const viewport: Viewport = { themeColor: "#f4efe7" };
