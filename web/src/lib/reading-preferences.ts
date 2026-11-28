@@ -19,7 +19,7 @@ export const readingThemes = [
   { id: "cungky", name: "Cùng Kỳ", color: "#ffd34d" },
   { id: "daongot", name: "Đào Ngột", color: "#cdbb6e" },
   { id: "thaothiet", name: "Thao Thiết", color: "#43c6a0" },
-  // Landscape themes: a photo under a scrim (see public/scenery/SOURCES.md); `color` is the swatch fallback.
+  // Landscape themes: an uncovered, animated photo (see public/scenery/SOURCES.md and LandscapeMotion); `color` is the swatch fallback.
   { id: "rungsuong", name: "Rừng sương", color: "#7fa77a" },
   { id: "hoguong", name: "Hồ gương", color: "#5a8fb5" },
   { id: "bienbinhminh", name: "Biển bình minh", color: "#f0a050" },
@@ -75,12 +75,12 @@ export type FollowFx = typeof followFxOptions[number]["id"];
 
 export type ReadingPreferences = {
   theme: ReadingTheme; font: ReadingFont; fontSize: number; lineHeight: number;
-  columnWidth: 60 | 68 | 75; leaves: boolean; moments: boolean; weather: boolean; scene: Scene; follow: Follow; followLead: number; followFx: FollowFx; sound: AmbientSound; ambientVolume: number;
+  columnWidth: 60 | 68 | 75; motion: boolean; leaves: boolean; moments: boolean; weather: boolean; scene: Scene; follow: Follow; followLead: number; followFx: FollowFx; sound: AmbientSound; ambientVolume: number;
 };
-export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume"] as const;
+export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume"] as const;
 export const defaultPreferences: ReadingPreferences = {
   theme: "sepia", font: "sans", fontSize: 20, lineHeight: 1.8, columnWidth: 68,
-  leaves: true, moments: true, weather: true, scene: "off", follow: "word", followLead: 0, followFx: "fade", sound: "brown", ambientVolume: 0.1,
+  motion: true, leaves: true, moments: true, weather: true, scene: "off", follow: "word", followLead: 0, followFx: "fade", sound: "brown", ambientVolume: 0.1,
 };
 
 export function validPreferences(saved: unknown): Partial<ReadingPreferences> {
@@ -92,6 +92,7 @@ export function validPreferences(saved: unknown): Partial<ReadingPreferences> {
   if (typeof value.fontSize === "number" && Number.isInteger(value.fontSize) && value.fontSize >= 16 && value.fontSize <= 28) result.fontSize = value.fontSize;
   if (typeof value.lineHeight === "number" && value.lineHeight >= 1.5 && value.lineHeight <= 2.2 && Math.abs(value.lineHeight * 10 - Math.round(value.lineHeight * 10)) < 1e-8) result.lineHeight = value.lineHeight;
   if (value.columnWidth === 60 || value.columnWidth === 68 || value.columnWidth === 75) result.columnWidth = value.columnWidth;
+  if (typeof value.motion === "boolean") result.motion = value.motion;
   if (typeof value.leaves === "boolean") result.leaves = value.leaves;
   if (typeof value.moments === "boolean") result.moments = value.moments;
   if (typeof value.weather === "boolean") result.weather = value.weather;

@@ -1,0 +1,77 @@
+/* Animated landscape themes (components/LandscapeMotion.tsx). Everything sits behind the text (z-index -1, painted
+   after the photo on body::before) and animates only transform and opacity, so the compositor does the work. */
+.lm { position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none; }
+/* Same box as `background: center / cover` for a 16:9 photo. The stage redraws the theme photo over the static one on
+   body::before and moves it slowly together with the effects, so they stay on their landmarks. */
+.lm-stage { position:absolute; left:50%; top:50%; width:max(100vw,177.78vh); height:max(100vh,56.25vw); translate:-50% -50%; background:var(--photo) center / cover no-repeat; animation:lm-camera 36s ease-in-out infinite alternate; }
+@keyframes lm-camera { from { transform:scale(1.04) translate(-1vw,-.5vh); } to { transform:scale(1.14) translate(2vw,1.2vh); } }
+.lm-stage > span { position:absolute; display:block; }
+
+/* Twinkling stars */
+.lm-star { width:calc(var(--s) * 3px); aspect-ratio:1; border-radius:50%; background:#fff; box-shadow:0 0 6px 1px rgb(190 215 255 / .9); animation:lm-twinkle var(--t) ease-in-out var(--d) infinite; }
+@keyframes lm-twinkle { 0%,100% { opacity:.05; transform:scale(.5); } 50% { opacity:1; transform:scale(1.25); } }
+
+/* Shooting stars: a short streak across the sky, then a long wait. */
+.lm-meteor { width:14%; height:2px; border-radius:2px; opacity:0; background:linear-gradient(90deg,#fff,rgb(170 205 255 / .6) 30%,transparent); filter:drop-shadow(0 0 5px #bcd6ff); animation:lm-meteor var(--t) linear var(--d) infinite; }
+@keyframes lm-meteor { 0% { opacity:0; transform:rotate(-28deg) translateX(0); } 1% { opacity:1; } 9% { opacity:0; transform:rotate(-28deg) translateX(-260%); } 100% { opacity:0; transform:rotate(-28deg) translateX(-260%); } }
+
+/* Mist */
+.lm-fog { width:55%; height:24%; border-radius:50%; background:radial-gradient(closest-side,rgb(235 242 238 / .62),rgb(225 235 230 / .28) 55%,transparent); animation:lm-fog var(--t) linear var(--d) infinite; }
+@keyframes lm-fog { from { transform:translateX(-110%); } to { transform:translateX(195%); } }
+.lm-lake-mist { height:11%; }
+
+/* Light shafts through the trees */
+.lm-shaft { width:13%; height:85%; transform-origin:50% 0; background:linear-gradient(180deg,rgb(255 250 220 / .42),transparent 85%); -webkit-mask-image:linear-gradient(90deg,transparent,#000 50%,transparent); mask-image:linear-gradient(90deg,transparent,#000 50%,transparent); animation:lm-shaft 12s ease-in-out var(--d) infinite alternate; }
+@keyframes lm-shaft { from { opacity:.15; transform:rotate(14deg); } to { opacity:.9; transform:rotate(24deg); } }
+
+/* Fireflies */
+.lm-firefly { width:calc(var(--s) * 6px); aspect-ratio:1; border-radius:50%; background:#f4ff9e; box-shadow:0 0 10px 4px rgb(214 255 90 / .75); animation:lm-firefly var(--t) ease-in-out var(--d) infinite; }
+@keyframes lm-firefly { 0%,100% { opacity:0; transform:translate(0,0); } 25% { opacity:1; transform:translate(var(--drift),-26px); } 50% { opacity:.25; transform:translate(calc(var(--drift) * -.6),-52px); } 75% { opacity:1; transform:translate(calc(var(--drift) * .8),-24px); } }
+
+/* Falling leaves */
+.lm-leaf { width:calc(var(--s) * 11px); height:calc(var(--s) * 7px); border-radius:80% 0 80% 0; background:#b9cf7c; animation:lm-leaf var(--t) linear var(--d) infinite; }
+@keyframes lm-leaf { 0% { opacity:0; transform:translate(0,0) rotate(0); } 10% { opacity:.85; } 50% { transform:translate(var(--drift),34vh) rotate(260deg); } 100% { opacity:0; transform:translate(calc(var(--drift) * -1),72vh) rotate(540deg); } }
+
+/* Sunlight and starlight sparkling on water */
+.lm-glint { width:calc(var(--s) * 26px); height:2px; border-radius:2px; background:linear-gradient(90deg,transparent,#fff,transparent); box-shadow:0 0 8px rgb(255 240 200 / .8); animation:lm-glint var(--t) ease-in-out var(--d) infinite; }
+@keyframes lm-glint { 0%,100% { opacity:0; transform:translateX(0) scaleX(.3); } 50% { opacity:.95; transform:translateX(var(--drift)) scaleX(1.15); } }
+.lm-bienbinhminh .lm-glint { background:linear-gradient(90deg,transparent,#ffe9a8,transparent); }
+
+.lm-ripple { width:calc(var(--s) * 9%); aspect-ratio:5; border-radius:50%; border:1.5px solid rgb(225 242 255 / .75); animation:lm-ripple var(--t) ease-out var(--d) infinite; }
+@keyframes lm-ripple { from { opacity:.9; transform:scale(.1); } to { opacity:0; transform:scale(1.8); } }
+
+/* Birds crossing the sky */
+.lm-bird { width:calc(var(--s) * 20px); aspect-ratio:2.4; background:#1c1410; clip-path:polygon(0 20%,22% 0,50% 55%,78% 0,100% 20%,78% 28%,50% 100%,22% 28%); animation:lm-bird var(--t) linear var(--d) infinite; }
+@keyframes lm-bird { 0% { opacity:0; transform:translate(0,0) scaleY(1); } 5% { opacity:.8; } 10%,30%,50%,70%,90% { scale:1 .35; } 20%,40%,60%,80% { scale:1 1; } 95% { opacity:.8; } 100% { opacity:0; transform:translate(75vw,-8vh); } }
+
+/* Rising dust and sparks */
+.lm-mote { width:calc(var(--s) * 5px); aspect-ratio:1; border-radius:50%; background:#ffd9a0; box-shadow:0 0 9px 2px rgb(255 180 100 / .8); animation:lm-mote var(--t) linear var(--d) infinite; }
+@keyframes lm-mote { 0% { opacity:0; transform:translate(0,0); } 20% { opacity:.9; } 80% { opacity:.5; } 100% { opacity:0; transform:translate(calc(var(--drift) * 3),-34vh); } }
+
+/* Sunrise: a breathing sun with slowly turning rays */
+.lm-sun { width:20%; aspect-ratio:1; margin:-10% 0 0 -10%; border-radius:50%; background:radial-gradient(closest-side,rgb(255 250 225 / .9),rgb(255 205 110 / .45) 35%,transparent); mix-blend-mode:screen; animation:lm-breathe 7s ease-in-out infinite alternate; }
+.lm-rays { width:70%; aspect-ratio:1; margin:-35% 0 0 -35%; border-radius:50%; background:repeating-conic-gradient(rgb(255 226 150 / .3) 0 5deg,transparent 11deg 22.5deg); -webkit-mask-image:radial-gradient(closest-side,#000 8%,transparent); mask-image:radial-gradient(closest-side,#000 8%,transparent); mix-blend-mode:screen; animation:lm-spin 90s linear infinite; }
+@keyframes lm-breathe { from { opacity:.45; transform:scale(.85); } to { opacity:1; transform:scale(1.2); } }
+@keyframes lm-spin { to { transform:rotate(1turn); } }
+
+/* Soft coloured light: aurora, nebula gas, the milky way */
+.lm-glow { width:60%; height:34%; margin:-17% 0 0 -30%; border-radius:50%; mix-blend-mode:screen; animation:lm-breathe 9s ease-in-out infinite alternate; }
+.lm-glow-green { background:radial-gradient(closest-side,rgb(70 255 160 / .45),transparent); }
+.lm-glow-red { background:radial-gradient(closest-side,rgb(220 40 120 / .35),transparent); animation-duration:13s; animation-delay:-6s; }
+.lm-glow-milky { height:60%; background:radial-gradient(closest-side,rgb(150 165 255 / .22),transparent); animation-duration:15s; }
+.lm-glow-gas { background:radial-gradient(closest-side,rgb(255 140 70 / .35),transparent); }
+.lm-glow-blue { background:radial-gradient(closest-side,rgb(70 150 255 / .35),transparent); animation-duration:12s; animation-delay:-5s; }
+
+/* Aurora curtains rising from the horizon of the photo */
+.lm-curtain { left:-8%; top:50%; width:116%; height:26%; transform-origin:50% 100%; mix-blend-mode:screen; background:repeating-linear-gradient(92deg,transparent 0 1.2%,rgb(80 255 170 / .38) 2.2%,transparent 3.4% 5.1%,rgb(120 255 200 / .22) 6%,transparent 7.3%); -webkit-mask-image:radial-gradient(ellipse 55% 70% at 50% 78%,#000 20%,transparent 72%); mask-image:radial-gradient(ellipse 55% 70% at 50% 78%,#000 20%,transparent 72%); animation:lm-curtain 11s ease-in-out infinite alternate; }
+.lm-curtain-b { top:46%; background:repeating-linear-gradient(87deg,transparent 0 2.1%,rgb(90 230 255 / .26) 3.4%,transparent 4.8% 6.4%,rgb(190 90 255 / .22) 8%,transparent 9.7%); animation-duration:17s; animation-direction:alternate-reverse; }
+@keyframes lm-curtain { 0% { opacity:.35; transform:translateX(-3%) scaleY(.85) skewX(-5deg); } 50% { opacity:1; } 100% { opacity:.6; transform:translateX(3%) scaleY(1.25) skewX(5deg); } }
+
+/* Flares on the bright stars */
+.lm-flare { width:calc(var(--s) * 7%); aspect-ratio:1; translate:-50% -50%; border-radius:50%; mix-blend-mode:screen; background:radial-gradient(closest-side,#fff,rgb(190 215 255 / .5) 14%,transparent 34%),linear-gradient(transparent 49.3%,rgb(255 255 255 / .9) 50%,transparent 50.7%),linear-gradient(90deg,transparent 49.3%,rgb(255 255 255 / .9) 50%,transparent 50.7%); -webkit-mask-image:radial-gradient(closest-side,#000 20%,transparent); mask-image:radial-gradient(closest-side,#000 20%,transparent); animation:lm-flare var(--t) ease-in-out var(--d) infinite; }
+@keyframes lm-flare { 0%,100% { opacity:.1; transform:scale(.5) rotate(0); } 50% { opacity:1; transform:scale(1.2) rotate(12deg); } }
+
+/* Video backdrop (SceneryBackdrop.tsx): fades in over the photo once it actually plays. */
+.scenery-video { position:fixed; inset:0; z-index:-1; width:100%; height:100%; object-fit:cover; pointer-events:none; opacity:0; transition:opacity 1.2s ease; }
+.scenery-video[data-playing] { opacity:1; }
+@media(prefers-reduced-motion:reduce) { .lm,.scenery-video { display:none; } }
