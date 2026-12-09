@@ -364,12 +364,15 @@ if ($Publish) {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { $variables[$name] = $value }
         }
-        $cli = Join-Path (Split-Path (Get-Command vercel).Source) 'node_modules/vercel/dist/index.js'
+        # Entry đổi giữa các bản CLI (dist/index.js → dist/vc.js ở v68), nên đọc từ "bin" trong package.json.
+        $cliDir = Join-Path (Split-Path (Get-Command vercel).Source) 'node_modules/vercel'
+        $cli = Join-Path $cliDir (Get-Content -LiteralPath (Join-Path $cliDir 'package.json') -Raw | ConvertFrom-Json).bin.vercel
+        if (-not (Test-Path -LiteralPath $cli)) { throw "Không tìm thấy Vercel CLI tại $cli. Cài lại: npm install -g vercel" }
         foreach ($name in $variables.Keys) {
             # Write stdin without PowerShell's trailing newline; never put secrets in argv.
             $info = [Diagnostics.ProcessStartInfo]::new()
             $info.FileName = (Get-Command node).Source
-            foreach ($argument in @($cli, 'env', 'add', $name, 'production', '--force', '--yes')) { $info.ArgumentList.Add($argument) }
+            foreach ($argument in @($cli, 'env', 'add', $name, '--environment', 'production', '--force', '--yes')) { $info.ArgumentList.Add($argument) }
             if ($name -in @('API_ACCESS_TOKEN', 'READER_WEB_PASSWORD')) { $info.ArgumentList.Add('--sensitive') }
             $info.UseShellExecute = $false
             $info.CreateNoWindow = $true
