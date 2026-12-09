@@ -3,7 +3,7 @@
 #   .\reader.ps1 -Tunnel             API riêng + Cloudflare Quick Tunnel (không deploy)
 #   .\reader.ps1 -Publish            Như -Tunnel rồi cập nhật env + redeploy web trên Vercel
 #   .\reader.ps1 -Restart -Publish   Sau khi sửa backend: build lại API đang chạy
-# Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, Piper và VieNeu khi cần.
+# Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
 param(
@@ -161,6 +161,24 @@ function Initialize-Piper {
     $env:PIPER_NGOCNGAN_CONFIG = Join-Path $voicesDir 'ngoc_ngan.onnx.json'
 }
 
+# onnxruntime >= 1.20 (VieNeu) cần VC++ Redistributable >= 14.40; bản cũ hơn báo
+# "DLL initialization routine failed" khi import. Cài/nâng cấp qua winget (có hộp thoại UAC).
+function Initialize-VCRedist {
+    $dll = Join-Path $env:SystemRoot 'System32\msvcp140.dll'
+    $minimum = [version]'14.40'
+    function Get-VCRedistVersion {
+        if (-not (Test-Path -LiteralPath $dll)) { return [version]'0.0' }
+        $info = (Get-Item -LiteralPath $dll).VersionInfo
+        return [version]::new($info.FileMajorPart, $info.FileMinorPart)
+    }
+    $current = Get-VCRedistVersion
+    if ($current -ge $minimum) { return }
+    Write-Host "Đang cài Visual C++ Redistributable (hiện có $current, cần >= $minimum)..."
+    winget install --id Microsoft.VCRedist.2015+.x64 --exact --silent --accept-source-agreements --accept-package-agreements | Out-Host
+    $current = Get-VCRedistVersion
+    if ($current -lt $minimum) { throw "Visual C++ Redistributable vẫn là $current. Cài thủ công: winget upgrade Microsoft.VCRedist.2015+.x64" }
+}
+
 function Test-VieNeuReady {
     try { $health = Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2 } catch { return $false }
     if ($health.status -ne 'ok' -or $health.sample_rate -ne 48000 -or -not $health.backend) { return $false }
@@ -176,6 +194,7 @@ function Start-VieNeu {
     $env:VIENEU_API_URL = 'http://127.0.0.1:8000/v1'
     if (Test-VieNeuReady) { return }
     if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 8000 đang được dịch vụ khác sử dụng.' }
+    Initialize-VCRedist
     $repo = Join-Path $root 'test\VieNeu-TTS'
     if (-not (Test-Path (Join-Path $repo 'pyproject.toml'))) {
         $git = Use-Tool 'git' 'Git.Git'

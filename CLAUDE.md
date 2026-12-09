@@ -14,7 +14,7 @@ Novel Reader is a two-tier app: a Go backend (`go-api/`) and a Next.js 16 fronte
 
 ## Commands
 
-`reader.ps1` at the repo root is the only launcher. On a fresh Windows machine it installs (via `winget`) PowerShell 7, Go, Node.js, Git, uv, cloudflared and the Vercel CLI as needed, downloads Piper + voices, and clones/syncs VieNeu (pinned commit; CUDA extra when `nvidia-smi` exists). It must stay UTF-8 with BOM and parseable by Windows PowerShell 5.1 up to the pwsh relaunch.
+`reader.ps1` at the repo root is the only launcher. On a fresh Windows machine it installs (via `winget`) PowerShell 7, Go, Node.js, Git, uv, cloudflared, the Vercel CLI and the VC++ Redistributable (>= 14.40, needed by VieNeu's onnxruntime) as needed, downloads Piper + voices, and clones/syncs VieNeu (pinned commit; CUDA extra when `nvidia-smi` exists). It must stay UTF-8 with BOM and parseable by Windows PowerShell 5.1 up to the pwsh relaunch.
 
 ```powershell
 # Local dev: Go API (8081) + Next.js (3000) together
