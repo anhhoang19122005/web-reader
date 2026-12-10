@@ -208,7 +208,8 @@ function Start-VieNeu {
     # Cài lại khi .venv hỏng (chép/đồng bộ từ máy khác trỏ tới Python không tồn tại),
     # hoặc khi máy có card NVIDIA mà .venv chưa có PyTorch CUDA (VIENEU_BACKEND=onnx để giữ CPU).
     $gpu = $env:VIENEU_BACKEND -ne 'onnx' -and [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-    $check = if ($gpu) { 'import vieneu, torch; assert torch.cuda.is_available()' } else { 'import vieneu' }
+    # vieneu imports from src/ even when site-packages lost files (OneDrive), so import real dependencies too.
+    $check = if ($gpu) { 'import vieneu._v3_turbo_engine.modeling_v3_turbo, torch; assert torch.cuda.is_available()' } else { 'import vieneu, numpy, onnxruntime' }
     $healthyVenv = $false
     if (Test-Path $python) {
         Push-Location $repo
@@ -217,6 +218,8 @@ function Start-VieNeu {
     if (-not $healthyVenv) {
         $uv = Use-Tool 'uv' 'astral-sh.uv'
         $extra = if ($gpu) { @('--extra', 'cuda') } else { @() }
+        # Plain sync trusts dist-info and won't restore files deleted inside installed packages.
+        if (Test-Path $python) { $extra += '--reinstall' }
         Write-Host "Đang cài môi trường VieNeu (uv sync $extra), lần đầu có thể mất vài phút..."
         Push-Location $repo
         try { & $uv sync --frozen @extra; if ($LASTEXITCODE -ne 0) { throw 'uv sync thất bại.' } } finally { Pop-Location }
