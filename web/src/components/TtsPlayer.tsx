@@ -3,7 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
-import { apiUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse } from "../lib/api";
+import { audioUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse } from "../lib/api";
 import { useTtsSession } from "../lib/tts-session";
 import { followFxOptions, followOptions, useReadingPreferences } from "../lib/reading-preferences";
 import { audioPosition, resumePoint } from "../lib/tts-progress";
@@ -217,7 +217,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
     const controller = new AbortController();
     pendingAudio.current.set(request.audioKey, { index, settings: request.settings, controller });
     try {
-      const audio = await fetch(apiUrl(response.audioUrl), { signal: controller.signal });
+      const audio = await fetch(audioUrl(response.audioUrl), { signal: controller.signal });
       if (!audio.ok) return;
       const blob = await audio.blob();
       if (controller.signal.aborted || version !== settingsVersion.current || activeChunkIndex !== activeIndex.current) return;
@@ -286,7 +286,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       setChunkIndex(index);
       useTtsSession.setState({ marks: response.marks ?? [] });
       onChunkChange(request.chunk, { auto });
-      audio.src = buffered?.url ?? apiUrl(response.audioUrl);
+      audio.src = buffered?.url ?? audioUrl(response.audioUrl);
       audio.volume = volume;
       audio.playbackRate = playbackRate;
       await audio.play();

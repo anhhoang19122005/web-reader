@@ -140,8 +140,12 @@ func (a *App) Close() error { return a.client.Disconnect(context.Background()) }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.config.AccessToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Reader-Token")), []byte(a.config.AccessToken)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, newAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "Không có quyền truy cập API."))
-		return
+		if !a.signedAudioRequest(r) {
+			writeJSON(w, http.StatusUnauthorized, newAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "Không có quyền truy cập API."))
+			return
+		}
+		// The signature is the credential, so any page holding the link may read it (player prefetch uses fetch).
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 	if !a.allowCORS(w, r) {
 		return

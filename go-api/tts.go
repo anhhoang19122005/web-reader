@@ -361,7 +361,9 @@ func (a *App) generateTTS(w http.ResponseWriter, r *http.Request) *apiError {
 		if owned := a.ownedBook(r.Context(), chapter.BookID); owned != nil {
 			return owned
 		}
-		writeJSON(w, http.StatusOK, generated.Val.(ttsResponse))
+		response := generated.Val.(ttsResponse)
+		response.AudioURL = a.signAudioURL(response.AudioURL)
+		writeJSON(w, http.StatusOK, response)
 		return nil
 	}
 }
