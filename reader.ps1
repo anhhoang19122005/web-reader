@@ -3,6 +3,8 @@
 #   .\reader.ps1 -Tunnel             API riêng + Cloudflare Quick Tunnel (không deploy)
 #   .\reader.ps1 -Publish            Như -Tunnel rồi cập nhật env + redeploy web trên Vercel
 #   .\reader.ps1 -Restart -Publish   Sau khi sửa backend: build lại API đang chạy
+#   .\reader.ps1 -Restart -SelfHost  Không dùng Vercel: web Next.js chạy trên máy này, tunnel trỏ thẳng vào web
+#   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
@@ -10,6 +12,8 @@ param(
     [switch]$Publish,
     [switch]$Tunnel,
     [switch]$Restart,
+    [switch]$SelfHost,
+    [switch]$Tailscale,
     [ValidateRange(1, 65535)][int]$Port = 8083,
     # Nội bộ: dọn binary/log cũ của chế độ tunnel (tests/cleanup-reader-home.Tests.ps1 gọi trực tiếp).
     [switch]$Cleanup,
@@ -28,6 +32,7 @@ function Update-Path {
 function Use-Tool([string]$Name, [string]$WingetId) {
     $command = Get-Command $Name -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw "Máy chưa có winget nên không tự cài được $Name. Cài 'App Installer' từ Microsoft Store (hoặc cập nhật Windows) rồi chạy lại." }
     Write-Host "Đang cài $Name ($WingetId)..."
     winget install --id $WingetId --exact --silent --accept-source-agreements --accept-package-agreements | Out-Host
     Update-Path
@@ -49,6 +54,18 @@ if ($PSVersionTable.PSVersion -lt [version]'7.4') {
 
 $root = $PSScriptRoot
 $work = Join-Path $root '.reader-deploy'
+
+# Thanh tiến trình tổng: mỗi bước lớn in một dòng [n/N] và cập nhật Write-Progress.
+# Tổng bước ước lượng theo chế độ; các bước dài (winget, tải file, npm, uv) tự hiện tiến trình riêng.
+$script:step = 0
+$script:stepTotal = if ($Publish) { 7 } elseif ($SelfHost) { 8 } elseif ($Tunnel) { 6 } else { 5 }
+function Write-Step([string]$Text) {
+    $script:step++
+    $percent = [Math]::Min(99, [int](100 * ($script:step - 1) / $script:stepTotal))
+    Write-Progress -Activity 'Novel Reader' -Status "[$($script:step)/$($script:stepTotal)] $Text" -PercentComplete $percent
+    Write-Host "[$($script:step)/$($script:stepTotal)] $Text"
+}
+function Stop-Step { Write-Progress -Activity 'Novel Reader' -Completed }
 
 # Chỉ dọn binary/log cũ sau khi API và tunnel mới đã chạy; không bao giờ đụng process ngoài thư mục này.
 function Invoke-DeployCleanup([string]$Directory, [switch]$Retire, [int]$OldPort, [int]$OldTunnelPid) {
@@ -251,6 +268,28 @@ function Start-VieNeu {
     throw 'VieNeu chưa sẵn sàng sau 10 phút. Xem .reader-deploy/vieneu.stderr.log.'
 }
 
+# Chẩn đoán: RAM của VieNeu tăng dần sau vài giờ mà chưa rõ vì sao. Mỗi phút ghi RAM và số
+# request đã xử lý vào .reader-deploy/vieneu-mem.log; tiến trình ghi tự dừng khi VieNeu tắt.
+function Start-VieNeuMemoryLog {
+    $pidPath = Join-Path $work 'vieneu-mem.pid'
+    if ((Test-Path $pidPath) -and (Get-Process -Id ([int](Get-Content $pidPath)) -ErrorAction SilentlyContinue)) { return }
+    $log = Join-Path $work 'vieneu-mem.log'
+    $requests = Join-Path $work 'vieneu.stderr.log'
+    $loop = @"
+while (`$true) {
+    `$owner = (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess
+    `$p = if (`$owner) { Get-Process -Id `$owner -ErrorAction SilentlyContinue }
+    if (-not `$p) { break }
+    `$done = @(Select-String -LiteralPath '$requests' -Pattern ' done: ' -SimpleMatch -ErrorAction SilentlyContinue).Count
+    '{0:yyyy-MM-dd HH:mm}  pid={1}  WS={2}MB  Private={3}MB  requests={4}' -f (Get-Date), `$p.Id, [int](`$p.WorkingSet64 / 1MB), [int](`$p.PrivateMemorySize64 / 1MB), `$done | Add-Content -LiteralPath '$log'
+    Start-Sleep -Seconds 60
+}
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($loop))
+    $logger = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-EncodedCommand', $encoded) -WindowStyle Hidden -PassThru
+    $logger.Id | Set-Content -LiteralPath $pidPath
+}
+
 function Test-ApiHealth([string]$Url, [hashtable]$Headers, [int]$Timeout = 2) {
     try { return (Invoke-RestMethod -Uri "$Url/api/health" -Headers $Headers -TimeoutSec $Timeout).status -eq 'UP' } catch { return $false }
 }
@@ -258,27 +297,44 @@ function Test-ApiHealth([string]$Url, [hashtable]$Headers, [int]$Timeout = 2) {
 # --- Chuẩn bị chung ---
 Update-Path
 $envFile = Join-Path $root '.env'
-if (-not (Test-Path -LiteralPath $envFile)) { throw 'Thiếu file .env. Chép .env.example thành .env rồi điền MONGODB_URI.' }
+Write-Step 'Kiểm tra cấu hình .env'
+if (-not (Test-Path -LiteralPath $envFile)) {
+    # Máy mới: tạo .env từ mẫu; chỉ MONGODB_URI là bí mật bắt buộc phải do bạn nhập.
+    $example = Join-Path $root '.env.example'
+    if (-not (Test-Path -LiteralPath $example)) { throw 'Thiếu cả .env lẫn .env.example.' }
+    Write-Host 'Máy mới: tạo .env từ .env.example.'
+    $uri = Read-Host 'Dán MONGODB_URI (mongodb+srv://...)'
+    if ([string]::IsNullOrWhiteSpace($uri)) { throw 'Cần MONGODB_URI để chạy.' }
+    Get-Content -LiteralPath $example | ForEach-Object { if ($_ -match '^MONGODB_URI=') { "MONGODB_URI=$uri" } else { $_ } } | Set-Content -LiteralPath $envFile -Encoding utf8
+}
 foreach ($line in Get-Content -LiteralPath $envFile) {
     if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
         Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim('"').Trim("'")
     }
 }
 if ([string]::IsNullOrWhiteSpace($env:MONGODB_URI)) { throw 'Thiếu MONGODB_URI trong .env.' }
+Write-Step 'Kiểm tra/cài Go'
 $go = Use-Tool 'go' 'GoLang.Go'
+Write-Step 'Chuẩn bị giọng Piper (lần đầu tải ~130MB)'
 Initialize-Piper
+Write-Step 'Chuẩn bị giọng VieNeu (lần đầu có thể vài phút)'
 try { Start-VieNeu } catch {
     Remove-Item Env:VIENEU_API_URL -ErrorAction SilentlyContinue
     Write-Warning "Chạy tiếp không có giọng VieNeu: $($_.Exception.Message)"
 }
+if ($env:VIENEU_API_URL) {
+    try { Start-VieNeuMemoryLog } catch { Write-Warning "Không ghi được RAM VieNeu: $($_.Exception.Message)" }
+}
 
-if (-not ($Tunnel -or $Publish)) {
+if ($Tailscale -and -not $SelfHost) { throw '-Tailscale phải đi cùng -SelfHost.' }
+if (-not ($Tunnel -or $Publish -or $SelfHost)) {
     # --- Dev: Go API + Next.js, mỗi cái một cửa sổ (kế thừa biến môi trường ở trên) ---
     $listener = Get-NetTCPConnection -LocalPort 8081 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($listener) {
         $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
         throw "Cổng 8081 đang được dùng bởi PID $($listener.OwningProcess) ($(if ($owner) { $owner.ProcessName } else { 'unknown' })). Đóng process đó rồi chạy lại."
     }
+    Write-Step 'Cài web và khởi động API + web'
     $npm = Use-Tool 'npm.cmd' 'OpenJS.NodeJS.LTS'
     $webPath = Join-Path $root 'web'
     if (-not (Test-Path (Join-Path $webPath 'node_modules'))) {
@@ -293,6 +349,7 @@ if (-not ($Tunnel -or $Publish)) {
     Start-Process pwsh -WorkingDirectory $webPath -ArgumentList @('-NoExit', '-NoProfile', '-Command', "& '$npm' run dev")
     Write-Host 'Go API: http://localhost:8081/api/health'
     Write-Host 'Web: http://localhost:3000/library'
+    Stop-Step
     return
 }
 
@@ -325,6 +382,7 @@ if ($Restart -and $healthy) {
     Stop-Process -Id $managedPid
     $healthy = $false
 }
+Write-Step 'Build và chạy API'
 if (-not $healthy) {
     if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { throw "Port $Port đã được dùng bởi process khác. Không tự dừng process." }
     $binary = Join-Path $work "reader-home-api-$Port.exe"
@@ -339,6 +397,121 @@ if (-not $healthy) {
     }
     if (-not $healthy) { throw 'API chưa sẵn sàng. Xem .reader-deploy/api.stderr.log.' }
 }
+
+if ($SelfHost) {
+    # --- Web chạy trên máy này: Next.js (mật khẩu như bản Vercel) chuyển /api sang Go API qua localhost,
+    # nên chỉ web ra Internet và không tốn quota Vercel. Tunnel giữ nguyên địa chỉ khi build lại web.
+    $webPort = 3100
+    $webUrl = "http://127.0.0.1:$webPort"
+    $webStatePath = Join-Path $work 'web-state.json'
+    $webState = if (Test-Path -LiteralPath $webStatePath) { Get-Content -LiteralPath $webStatePath -Raw | ConvertFrom-Json }
+    $node = Use-Tool 'node' 'OpenJS.NodeJS.LTS'
+    $npm = Use-Tool 'npm.cmd' 'OpenJS.NodeJS.LTS'
+    $webPath = Join-Path $root 'web'
+    if ($webState.webPid) {
+        $old = Get-CimInstance Win32_Process -Filter "ProcessId=$($webState.webPid)"
+        if ($old -and $old.CommandLine -like '*next*start*') { Stop-Process -Id $old.ProcessId; Wait-Process -Id $old.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }
+    }
+    if (Get-NetTCPConnection -LocalPort $webPort -State Listen -ErrorAction SilentlyContinue) { throw "Port $webPort đã được dùng bởi process khác. Không tự dừng process." }
+    $env:NEXT_PUBLIC_API_BASE_URL = '/api'
+    Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
+    $env:API_INTERNAL_URL = "$localApiUrl/api"
+    $env:API_ACCESS_TOKEN = $credentials.apiToken
+    $env:READER_WEB_PASSWORD = $credentials.password
+    # Chủ máy đã chọn bỏ mật khẩu cho web tự host: ai có link tunnel cũng vào được (kể cả xoá truyện, dùng GPU).
+    $env:READER_WEB_PUBLIC = 'true'
+    Write-Step 'Cài và build web (lần đầu có thể vài phút)'
+    Push-Location $webPath
+    try {
+        if (-not (Test-Path 'node_modules')) { & $npm install; if ($LASTEXITCODE -ne 0) { throw 'Không cài được dependency cho web.' } }
+        & $npm run build; if ($LASTEXITCODE -ne 0) { throw 'Build web thất bại.' }
+    } finally { Pop-Location }
+    # node trực tiếp (không qua npm) để PID lưu lại đúng là process web, dừng được ở lần sau.
+    Write-Step 'Chạy web'
+    $web = Start-Process -FilePath $node -ArgumentList @('node_modules/next/dist/bin/next', 'start', '-p', $webPort, '-H', '127.0.0.1') -WorkingDirectory $webPath -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $work 'web.stdout.log') -RedirectStandardError (Join-Path $work 'web.stderr.log')
+    $ready = $false
+    for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
+        Start-Sleep -Seconds 1
+        # 401 = web đã chạy và đang hỏi mật khẩu.
+        try { $ready = (Invoke-WebRequest "$webUrl/library" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode -in 200, 401 } catch {}
+        if (-not $ready -and $web.HasExited) { throw 'Web không khởi động được. Xem .reader-deploy/web.stderr.log.' }
+    }
+    if (-not $ready) { throw 'Web chưa sẵn sàng. Xem .reader-deploy/web.stderr.log.' }
+    $webTunnelUrl = $null
+    $alive = $false
+    if (-not $Tailscale -and $webState.tunnelPid -and (Get-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue).ProcessName -eq 'cloudflared') {
+        # Cloudflare expires quick tunnels while cloudflared keeps running, so probe the public URL too.
+        try { $alive = (Invoke-WebRequest -UseBasicParsing -Uri "$($webState.tunnelUrl)/library" -TimeoutSec 15).StatusCode -eq 200 } catch { }
+        if (-not $alive) { Stop-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue }
+    }
+    Write-Step $(if ($Tailscale) { 'Bật Tailscale Funnel' } else { 'Mở Cloudflare tunnel' })
+    if ($Tailscale) {
+        # Funnel do tailscaled giữ (không có process con để quản lý), nên không lưu PID.
+        $tailscaleExe = Use-Tool 'tailscale' 'Tailscale.Tailscale'
+        $funnelLog = Join-Path $work 'tailscale-funnel.log'
+        $self = (& $tailscaleExe status --json | ConvertFrom-Json)
+        if ($self.BackendState -ne 'Running') {
+            # Máy mới: `tailscale up` in link đăng nhập; mở link bằng trình duyệt rồi chờ tới 5 phút.
+            Write-Host 'Tailscale chưa đăng nhập: đang mở trình duyệt, hãy đăng nhập tài khoản Tailscale...'
+            $upProcess = Start-Process -FilePath $tailscaleExe -ArgumentList @('up') -WindowStyle Hidden -PassThru -RedirectStandardOutput "$funnelLog.up" -RedirectStandardError "$funnelLog.up.err"
+            $opened = $false
+            for ($i = 0; $i -lt 150 -and $self.BackendState -ne 'Running'; $i++) {
+                Start-Sleep -Seconds 2
+                Write-Progress -Activity 'Novel Reader' -Status 'Chờ đăng nhập Tailscale trong trình duyệt' -PercentComplete ([int](100 * $i / 150))
+                if (-not $opened) {
+                    $link = [regex]::Match([string](Get-Content "$funnelLog.up", "$funnelLog.up.err" -Raw -ErrorAction SilentlyContinue), 'https://login\.tailscale\.com/\S+')
+                    if ($link.Success) { Start-Process $link.Value; $opened = $true }
+                }
+                $self = (& $tailscaleExe status --json | ConvertFrom-Json)
+            }
+            if ($self.BackendState -ne 'Running') { Stop-Process -Id $upProcess.Id -ErrorAction SilentlyContinue; throw "Chưa đăng nhập được Tailscale (trạng thái: $($self.BackendState)). Chạy lại sau khi đăng nhập." }
+        }
+        # Lần đầu Funnel có thể chờ bạn bật trong trang quản trị tailnet; quá 30 giây thì dừng và in hướng dẫn.
+        $funnel = Start-Process -FilePath $tailscaleExe -ArgumentList @('funnel', '--bg', $webPort) -WindowStyle Hidden -PassThru -RedirectStandardOutput $funnelLog -RedirectStandardError "$funnelLog.err"
+        if (-not $funnel.WaitForExit(30000)) { Stop-Process -Id $funnel.Id -ErrorAction SilentlyContinue; throw "Tailscale Funnel chưa bật: $((Get-Content $funnelLog, "$funnelLog.err" -Raw -ErrorAction SilentlyContinue) -join ' ')" }
+        if ($funnel.ExitCode -ne 0) { throw "tailscale funnel lỗi: $((Get-Content $funnelLog, "$funnelLog.err" -Raw -ErrorAction SilentlyContinue) -join ' ')" }
+        $webTunnelUrl = 'https://' + $self.Self.DNSName.TrimEnd('.')
+        $webTunnelPid = $null
+        # Chứng chỉ HTTPS lần đầu có thể mất vài chục giây.
+        $up = $false
+        for ($i = 0; $i -lt 20 -and -not $up; $i++) {
+            try { $up = (Invoke-WebRequest -UseBasicParsing -Uri "$webTunnelUrl/library" -TimeoutSec 10).StatusCode -eq 200 } catch { Start-Sleep -Seconds 3 }
+        }
+        if (-not $up) { Write-Warning "Chưa truy cập được $webTunnelUrl (có thể đang cấp chứng chỉ HTTPS). Thử lại sau ít phút." }
+    } elseif ($alive) {
+        $webTunnelUrl = $webState.tunnelUrl
+        $webTunnelPid = $webState.tunnelPid
+    } else {
+        $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
+        $log = Join-Path $work "web-tunnel-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).log"
+        $quickTunnelConfig = Join-Path ([IO.Path]::GetTempPath()) 'reader-quick-tunnel-config.yml'
+        Set-Content -LiteralPath $quickTunnelConfig -Value 'no-autoupdate: true' -Encoding ascii
+        $tunnelProcess = Start-Process -FilePath $cloudflared -ArgumentList @('tunnel', '--config', $quickTunnelConfig, '--url', $webUrl) -WindowStyle Hidden -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.stdout"
+        for ($i = 0; $i -lt 45 -and -not $webTunnelUrl; $i++) {
+            Start-Sleep -Seconds 1
+            # Not -match/$Matches: a failed or empty read keeps $Matches from the .env loop above.
+            $found = [regex]::Match([string](Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue), 'https://[a-z0-9-]+\.trycloudflare\.com')
+            if ($found.Success) { $webTunnelUrl = $found.Value }
+            elseif ($tunnelProcess.HasExited) { throw "Tunnel không khởi động được. Xem $log" }
+        }
+        if (-not $webTunnelUrl) { throw "Không nhận được URL tunnel. Xem $log" }
+        $webTunnelPid = $tunnelProcess.Id
+    }
+    @{ tunnelUrl = $webTunnelUrl; tunnelPid = $webTunnelPid; webPid = $web.Id } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
+    @("Website: $webTunnelUrl/library", 'Không cần mật khẩu (READER_WEB_PUBLIC=true).') | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
+    # Nối thêm vào lịch sử, chỉ khi URL khác dòng cuối (tunnel cũ được tái dùng thì không lặp).
+    $historyPath = Join-Path $work 'tunnel-history.txt'
+    $lastLine = if (Test-Path -LiteralPath $historyPath) { Get-Content -LiteralPath $historyPath -Tail 1 } else { '' }
+    if ($lastLine -notlike "*$webTunnelUrl*") { Add-Content -LiteralPath $historyPath -Value "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $webTunnelUrl/library" -Encoding utf8 }
+    Write-Host "Web (chạy trên máy này, không mật khẩu): $webTunnelUrl/library"
+    # Mở trang đọc bằng Edge ở chế độ app (cửa sổ gọn, không thanh địa chỉ/tab).
+    $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($edge) { Start-Process -FilePath $edge -ArgumentList "--app=$webTunnelUrl/library" }
+    else { Write-Host 'Không thấy Microsoft Edge; mở link trên bằng trình duyệt khác.' }
+    Stop-Step
+    return
+}
+
 $tunnelUrl = $null
 $previous = $null
 if (Test-Path -LiteralPath $statePath) {
@@ -348,6 +521,7 @@ if (Test-Path -LiteralPath $statePath) {
         $tunnelUrl = $previous.tunnelUrl
     }
 }
+Write-Step 'Mở Cloudflare tunnel cho API'
 if (-not $tunnelUrl) {
     $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
     $log = Join-Path $work "tunnel-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).log"
@@ -368,6 +542,7 @@ if (-not $tunnelUrl) {
 Write-Host "API tunnel: $tunnelUrl (được bảo vệ bằng token)"
 Write-Host "Tài khoản web nằm trong: $(Join-Path $work 'login.txt')"
 if ($Publish) {
+    Write-Step 'Deploy web lên Vercel (cài CLI/đăng nhập lần đầu)'
     $npm = Use-Tool 'npm.cmd' 'OpenJS.NodeJS.LTS'
     if (-not (Get-Command vercel -ErrorAction SilentlyContinue)) {
         & $npm install -g vercel; if ($LASTEXITCODE -ne 0) { throw 'Không cài được Vercel CLI.' }
@@ -381,7 +556,8 @@ if ($Publish) {
         if (-not (Test-Path (Join-Path $webPath '.vercel\project.json'))) {
             vercel link --yes --project web-reader; if ($LASTEXITCODE -ne 0) { throw 'Không link được project Vercel web-reader.' }
         }
-        $variables = @{ NEXT_PUBLIC_API_BASE_URL = '/api'; API_INTERNAL_URL = "$tunnelUrl/api"; API_ACCESS_TOKEN = $credentials.apiToken; READER_WEB_PASSWORD = $credentials.password }
+        # Audio tải thẳng từ tunnel bằng link có chữ ký, không đi qua proxy Vercel (tốn băng thông/function).
+        $variables = @{ NEXT_PUBLIC_API_BASE_URL = '/api'; NEXT_PUBLIC_AUDIO_BASE_URL = "$tunnelUrl/api"; API_INTERNAL_URL = "$tunnelUrl/api"; API_ACCESS_TOKEN = $credentials.apiToken; READER_WEB_PASSWORD = $credentials.password }
         foreach ($name in @('NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY')) {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { $variables[$name] = $value }
@@ -411,6 +587,7 @@ if ($Publish) {
     } finally { Pop-Location }
 }
 
+Stop-Step
 # Only retire running backends/tunnels after the production website has switched.
 try {
     Invoke-DeployCleanup $work -Retire:$Publish -OldPort $previous.port -OldTunnelPid $previous.tunnelPid
