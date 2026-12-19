@@ -362,7 +362,7 @@ func (a *App) generateTTS(w http.ResponseWriter, r *http.Request) *apiError {
 			return owned
 		}
 		response := generated.Val.(ttsResponse)
-		response.AudioURL = a.signAudioURL(response.AudioURL)
+		response.AudioURL = a.signAudioURL(r.Context(), response.AudioURL)
 		writeJSON(w, http.StatusOK, response)
 		return nil
 	}

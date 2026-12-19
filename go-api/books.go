@@ -97,7 +97,7 @@ func (a *App) signUpload(w http.ResponseWriter, r *http.Request) *apiError {
 	if err := decodeJSON(r, &request); err != nil || fileType(request.Filename) == "" {
 		return newAPIError(http.StatusBadRequest, "UNSUPPORTED_FILE_TYPE", "Chỉ hỗ trợ tệp EPUB hoặc PDF.")
 	}
-	key := "incoming/" + uuid.NewString() + fileType(request.Filename)
+	key := "incoming/" + readerID(r.Context()) + "/" + uuid.NewString() + fileType(request.Filename)
 	token, err := store.CreateSignedUpload(r.Context(), key)
 	if err != nil {
 		return newAPIError(http.StatusBadGateway, "STORAGE_FAILED", "Không thể tạo URL upload.")
@@ -110,7 +110,13 @@ func (a *App) importBook(w http.ResponseWriter, r *http.Request) *apiError {
 	var request struct {
 		StorageKey string `json:"storageKey"`
 	}
-	if err := decodeJSON(r, &request); err != nil || !strings.HasPrefix(request.StorageKey, "incoming/") || fileType(request.StorageKey) == "" {
+	if err := decodeJSON(r, &request); err != nil || !validStorageKey(request.StorageKey) || fileType(request.StorageKey) == "" {
+		return newAPIError(http.StatusBadRequest, "INVALID_STORAGE_KEY", "Tệp upload không hợp lệ.")
+	}
+	userID := readerID(r.Context())
+	dir := path.Dir(request.StorageKey)
+	// Earlier admin uploads were staged directly under incoming/.
+	if dir != "incoming/"+userID && (userID != singleUserID || dir != "incoming") {
 		return newAPIError(http.StatusBadRequest, "INVALID_STORAGE_KEY", "Tệp upload không hợp lệ.")
 	}
 	defer a.store.Delete(r.Context(), request.StorageKey)
@@ -151,7 +157,7 @@ func (a *App) saveBook(w http.ResponseWriter, ctx context.Context, filename stri
 func (a *App) insertBook(ctx context.Context, bookID uuid.UUID, sourceKey, coverKey, fileKind string, book parsedBook) error {
 	document := mongoBook{
 		ID:                     bookID.String(),
-		UserID:                 singleUserID,
+		UserID:                 readerID(ctx),
 		Title:                  book.Title,
 		Author:                 book.Author,
 		CoverStorageKey:        coverKey,
@@ -181,7 +187,7 @@ func (a *App) insertBook(ctx context.Context, bookID uuid.UUID, sourceKey, cover
 		return nil
 	}
 	if _, err := a.collection(chapterCollection).InsertMany(ctx, chapters); err != nil {
-		_, _ = a.collection(booksCollection).DeleteOne(ctx, bson.M{"_id": document.ID, "userId": singleUserID})
+		_, _ = a.collection(booksCollection).DeleteOne(ctx, bson.M{"_id": document.ID, "userId": document.UserID})
 		return err
 	}
 	return nil
@@ -195,7 +201,7 @@ func (a *App) listBooks(w http.ResponseWriter, r *http.Request) *apiError {
 	cancel()
 	ctx := r.Context()
 	// Legacy embedded chapters are only counted here, so skip their text.
-	cursor, err := a.collection(booksCollection).Find(ctx, bson.M{"userId": singleUserID, "deletedAt": nil}, options.Find().
+	cursor, err := a.collection(booksCollection).Find(ctx, bson.M{"userId": readerID(ctx), "deletedAt": nil}, options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
 		SetProjection(bson.M{"chapters.plainText": 0, "chapters.contentHtml": 0}))
 	if err != nil {
@@ -210,7 +216,7 @@ func (a *App) listBooks(w http.ResponseWriter, r *http.Request) *apiError {
 		bookIDs[i] = document.ID
 	}
 	progressByBook := map[string]mongoProgress{}
-	progressCursor, err := a.collection(progressCollection).Find(ctx, bson.M{"userId": singleUserID, "bookId": bson.M{"$in": bookIDs}})
+	progressCursor, err := a.collection(progressCollection).Find(ctx, bson.M{"userId": readerID(ctx), "bookId": bson.M{"$in": bookIDs}})
 	if err != nil {
 		return databaseError(err)
 	}
@@ -248,7 +254,7 @@ func (a *App) listBooks(w http.ResponseWriter, r *http.Request) *apiError {
 			if count == 0 {
 				document.ChapterCount = len(document.Chapters)
 			}
-			if _, err := a.collection(booksCollection).UpdateOne(ctx, bson.M{"_id": document.ID, "userId": singleUserID}, bson.M{"$set": bson.M{"chapterCount": document.ChapterCount}}); err != nil {
+			if _, err := a.collection(booksCollection).UpdateOne(ctx, bson.M{"_id": document.ID, "userId": readerID(ctx)}, bson.M{"$set": bson.M{"chapterCount": document.ChapterCount}}); err != nil {
 				return databaseError(err)
 			}
 		}
@@ -365,7 +371,7 @@ func (a *App) deleteBook(w http.ResponseWriter, r *http.Request, bookID uuid.UUI
 	if err != nil {
 		return databaseError(err)
 	}
-	_, err = a.collection(booksCollection).UpdateOne(r.Context(), bson.M{"_id": document.ID, "userId": singleUserID, "deletedAt": nil}, bson.M{"$set": bson.M{"deletedAt": time.Now().UTC()}})
+	_, err = a.collection(booksCollection).UpdateOne(r.Context(), bson.M{"_id": document.ID, "userId": readerID(r.Context()), "deletedAt": nil}, bson.M{"$set": bson.M{"deletedAt": time.Now().UTC()}})
 	if err != nil {
 		return databaseError(err)
 	}
@@ -374,7 +380,7 @@ func (a *App) deleteBook(w http.ResponseWriter, r *http.Request, bookID uuid.UUI
 }
 
 func (a *App) ownedBook(ctx context.Context, bookID uuid.UUID) *apiError {
-	err := a.collection(booksCollection).FindOne(ctx, bson.M{"_id": bookID.String(), "userId": singleUserID, "deletedAt": nil}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	err := a.collection(booksCollection).FindOne(ctx, bson.M{"_id": bookID.String(), "userId": readerID(ctx), "deletedAt": nil}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
 	if err != nil {
 		if errorsIsNoRows(err) {
 			return newAPIError(http.StatusNotFound, "BOOK_NOT_FOUND", "Không tìm thấy sách.")

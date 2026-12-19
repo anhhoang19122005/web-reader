@@ -50,7 +50,7 @@ func (a *App) bookCover(w http.ResponseWriter, r *http.Request, id uuid.UUID) *a
 }
 
 func (a *App) restoreBook(w http.ResponseWriter, r *http.Request, id uuid.UUID) *apiError {
-	result, err := a.collection(booksCollection).UpdateOne(r.Context(), bson.M{"_id": id.String(), "userId": singleUserID, "deletedAt": bson.M{"$gte": time.Now().UTC().Add(-undoBookWindow)}}, bson.M{"$unset": bson.M{"deletedAt": ""}})
+	result, err := a.collection(booksCollection).UpdateOne(r.Context(), bson.M{"_id": id.String(), "userId": readerID(r.Context()), "deletedAt": bson.M{"$gte": time.Now().UTC().Add(-undoBookWindow)}}, bson.M{"$unset": bson.M{"deletedAt": ""}})
 	if err != nil {
 		return databaseError(err)
 	}
@@ -64,7 +64,7 @@ func (a *App) restoreBook(w http.ResponseWriter, r *http.Request, id uuid.UUID) 
 // Purging runs on the local API ticker and library reads (serverless compatible).
 // Markers remain until every dependent collection/storage object is cleaned up.
 func (a *App) PurgeDeletedBooks(ctx context.Context) error {
-	cursor, err := a.collection(booksCollection).Find(ctx, bson.M{"userId": singleUserID, "deletedAt": bson.M{"$lt": time.Now().UTC().Add(-undoBookWindow)}}, options.Find().SetLimit(10))
+	cursor, err := a.collection(booksCollection).Find(ctx, bson.M{"deletedAt": bson.M{"$lt": time.Now().UTC().Add(-undoBookWindow)}}, options.Find().SetLimit(10))
 	if err != nil {
 		return err
 	}
@@ -117,7 +117,7 @@ func (a *App) PurgeDeletedBooks(ctx context.Context) error {
 				return err
 			}
 		}
-		if _, err := a.collection(booksCollection).DeleteOne(ctx, bson.M{"_id": book.ID, "userId": singleUserID, "deletedAt": book.DeletedAt}); err != nil {
+		if _, err := a.collection(booksCollection).DeleteOne(ctx, bson.M{"_id": book.ID, "userId": book.UserID, "deletedAt": book.DeletedAt}); err != nil {
 			return err
 		}
 	}

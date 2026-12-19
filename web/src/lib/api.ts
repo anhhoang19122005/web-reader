@@ -1,4 +1,5 @@
 import type { ReadingPreferences } from "./reading-preferences";
+import { browserReader, contentCache, progressStorage, readerStorage } from "./account-storage";
 export type BookSummary = {
   id: string;
   title: string;
@@ -47,7 +48,7 @@ export type TtsMark = { ms: number; nonSpace: number };
 export type TtsGenerateResponse = { audioUrl: string; mimeType: string; durationMs: number; chunkIndex: number; startCharacter: number; endCharacter: number; cached: boolean; marks?: TtsMark[] };
 export type Bookmark = { id: string; chapterId: string; characterPosition: number; note: string | null; excerpt?: string; chapterTitle?: string; createdAt: string };
 
-type ApiError = { message?: string };
+type ApiError = { code?: string; message?: string };
 
 const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8081/api";
 export const apiUrl = (path: string) => `${baseUrl}${path}`;
@@ -56,9 +57,13 @@ const audioBaseUrl = process.env.NEXT_PUBLIC_AUDIO_BASE_URL || baseUrl;
 export const audioUrl = (path: string) => `${audioBaseUrl}${path}`;
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiUrl(path), init);
+  const username = browserReader();
+  const headers = new Headers(init?.headers);
+  if (baseUrl === "/api" && typeof document !== "undefined") headers.set("X-Reader-Client", username);
+  const response = await fetch(apiUrl(path), { ...init, headers });
   if (!response.ok) {
     const error = (await response.json().catch(() => ({}))) as ApiError;
+    if (error.code === "ACCOUNT_CHANGED" && typeof window !== "undefined") window.location.reload();
     throw new Error(error.message ?? "Không thể kết nối tới thư viện.");
   }
   if (response.status === 204) return undefined as T;
@@ -66,7 +71,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const copy = response.clone();
     void (async () => {
       try {
-        const cache = await caches.open("gac-sach-content-v1");
+        const cache = await caches.open(readerStorage(contentCache, username));
         const key = `/api${path}`;
         await cache.delete(key); await cache.put(key, copy);
         const keys = await cache.keys();
@@ -116,10 +121,12 @@ export const uploadBook = async (file: File, stage?: (stage: "uploading" | "pars
   return new Promise<{ id: string }>((resolve, reject) => {
     const upload = new XMLHttpRequest();
     upload.open("POST", apiUrl("/books/upload")); upload.timeout = 240_000;
+    if (baseUrl === "/api") upload.setRequestHeader("X-Reader-Client", browserReader());
     upload.upload.addEventListener("load", () => stage?.("parsing"));
     upload.onload = () => {
       try {
         const result = JSON.parse(upload.responseText);
+        if (result.code === "ACCOUNT_CHANGED") window.location.reload();
         if (upload.status >= 200 && upload.status < 300) resolve(result);
         else reject(new Error(result.message ?? "Không nhập được tệp sách."));
       } catch { reject(new Error("Máy chủ trả về dữ liệu không hợp lệ.")); }
@@ -132,12 +139,13 @@ export const uploadBook = async (file: File, stage?: (stage: "uploading" | "pars
 export const deleteBook = async (bookId: string) => {
   await request<void>(`/books/${bookId}`, { method: "DELETE" });
   try {
-    const cache = await caches.open("gac-sach-content-v1");
+    const cache = await caches.open(readerStorage(contentCache));
     const prefix = `/api/books/${encodeURIComponent(bookId)}`;
     for (const key of await cache.keys()) { const path = new URL(key.url).pathname; if (path === prefix || path.startsWith(prefix + "/")) await cache.delete(key); }
     await cache.delete("/api/books");
-    const queued = JSON.parse(localStorage.getItem("gac-sach-offline-progress") || "{}");
-    delete queued[bookId]; localStorage.setItem("gac-sach-offline-progress", JSON.stringify(queued));
+    const progressKey = readerStorage(progressStorage);
+    const queued = JSON.parse(localStorage.getItem(progressKey) || "{}");
+    delete queued[bookId]; localStorage.setItem(progressKey, JSON.stringify(queued));
   } catch { /* Deletion succeeded even when offline storage is unavailable. */ }
 };
 

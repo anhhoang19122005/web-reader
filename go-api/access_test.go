@@ -1,6 +1,7 @@
 package readerapi
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,7 +28,8 @@ func TestPrivateAPI(t *testing.T) {
 func TestSignedAudioLink(t *testing.T) {
 	app := &App{config: Config{AccessToken: "private-test-token"}}
 	path := "/tts/audio/00000000-0000-0000-0000-000000000001"
-	signed := app.signAudioURL(path)
+	ctx := context.Background()
+	signed := app.signAudioURL(ctx, path)
 	other := &App{config: Config{AccessToken: "other-token"}}
 	for name, c := range map[string]struct {
 		method, url string
@@ -39,10 +41,10 @@ func TestSignedAudioLink(t *testing.T) {
 		"other id":       {http.MethodGet, "/api" + strings.Replace(signed, "0001", "0002", 1), false},
 		"other endpoint": {http.MethodGet, "/api/books" + signed[len(path):], false},
 		"post":           {http.MethodPost, "/api" + signed, false},
-		"other token":    {http.MethodGet, "/api" + other.signAudioURL(path), false},
+		"other token":    {http.MethodGet, "/api" + other.signAudioURL(ctx, path), false},
 		"expired":        {http.MethodGet, "/api" + path + "?expires=1&sig=" + app.audioSignature(path, "1"), false},
 	} {
-		if got := app.signedAudioRequest(httptest.NewRequest(c.method, c.url, nil)); got != c.want {
+		if _, got := app.signedAudioReader(httptest.NewRequest(c.method, c.url, nil)); got != c.want {
 			t.Errorf("%s: got %v, want %v", name, got, c.want)
 		}
 	}
@@ -52,7 +54,39 @@ func TestSignedAudioLink(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("signed query on /health: got %d", w.Code)
 	}
-	if app.signAudioURL(path) == path || (&App{}).signAudioURL(path) != path {
+	if app.signAudioURL(ctx, path) == path || (&App{}).signAudioURL(ctx, path) != path {
 		t.Fatal("links must be signed only when the API is private")
+	}
+	member := context.WithValue(ctx, readerContextKey{}, "member")
+	memberURL := app.signAudioURL(member, path)
+	if username, valid := app.signedAudioReader(httptest.NewRequest(http.MethodGet, memberURL, nil)); !valid || username != "member" {
+		t.Fatal("the signed link must carry the member's identity")
+	}
+	if _, valid := app.signedAudioReader(httptest.NewRequest(http.MethodGet, strings.Replace(memberURL, "reader=member", "reader=reader", 1), nil)); valid {
+		t.Fatal("a signed link must reject a changed identity")
+	}
+}
+
+func TestAccountAdministrationRequiresTrustedAdmin(t *testing.T) {
+	for _, test := range []struct {
+		configured, supplied, username string
+		want                           int
+	}{
+		{"token", "", "reader", http.StatusUnauthorized},
+		{"", "", "reader", http.StatusNotFound},
+		{"token", "token", "member", http.StatusForbidden},
+	} {
+		app := &App{config: Config{AccessToken: test.configured}}
+		request := httptest.NewRequest(http.MethodPost, "/api/reader/accounts", strings.NewReader("{}"))
+		request.Header.Set("X-Reader-Token", test.supplied)
+		request.Header.Set("X-Reader-Account", test.username)
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, request)
+		if response.Code != test.want {
+			t.Errorf("got %d, want %d", response.Code, test.want)
+		}
+	}
+	if readerID(context.Background()) != singleUserID {
+		t.Fatal("admin must retain the existing data owner")
 	}
 }

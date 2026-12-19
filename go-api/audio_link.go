@@ -1,6 +1,7 @@
 package readerapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,24 +23,35 @@ func (a *App) audioSignature(path, expires string) string {
 }
 
 // signAudioURL turns "/tts/audio/<id>" into a link usable without the API token.
-func (a *App) signAudioURL(path string) string {
+func (a *App) signAudioURL(ctx context.Context, path string) string {
 	if a.config.AccessToken == "" {
 		return path
 	}
 	expires := strconv.FormatInt(time.Now().Add(audioLinkTTL).Unix(), 10)
+	if username := readerUsername(ctx); username != adminUsername {
+		path += "?reader=" + username
+		return path + "&expires=" + expires + "&sig=" + a.audioSignature(path, expires)
+	}
 	return path + "?expires=" + expires + "&sig=" + a.audioSignature(path, expires)
 }
 
-// signedAudioRequest accepts only GET/HEAD of one audio file with a valid, unexpired signature.
-func (a *App) signedAudioRequest(r *http.Request) bool {
+func (a *App) signedAudioReader(r *http.Request) (string, bool) {
 	path := strings.TrimPrefix(r.URL.Path, "/api")
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || !strings.HasPrefix(path, "/tts/audio/") {
-		return false
+		return "", false
 	}
 	expires := r.URL.Query().Get("expires")
 	seconds, err := strconv.ParseInt(expires, 10, 64)
 	if err != nil || time.Now().Unix() > seconds {
-		return false
+		return "", false
 	}
-	return hmac.Equal([]byte(r.URL.Query().Get("sig")), []byte(a.audioSignature(path, expires)))
+	username := r.URL.Query().Get("reader")
+	if username == "" {
+		username = adminUsername
+	} else if accountNamePattern.MatchString(username) {
+		path += "?reader=" + username
+	} else {
+		return "", false
+	}
+	return username, hmac.Equal([]byte(r.URL.Query().Get("sig")), []byte(a.audioSignature(path, expires)))
 }

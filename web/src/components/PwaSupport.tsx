@@ -2,11 +2,12 @@
 
 import { useEffect } from "react";
 import { saveProgress } from "../lib/api";
-
-export const offlineProgressKey = "gac-sach-offline-progress";
+import { browserReader, progressStorage, readerStorage } from "../lib/account-storage";
 export function PwaSupport() {
   useEffect(() => {
-    if (process.env.NODE_ENV === "production" && "serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js").then((registration) => registration.active?.postMessage({ type: "REFRESH_SHELL" })).catch(() => undefined);
+    const username = browserReader();
+    const offlineProgressKey = readerStorage(progressStorage, username);
+    if (process.env.NODE_ENV === "production" && "serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js").then((registration) => registration.active?.postMessage({ type: "REFRESH_SHELL", username })).catch(() => undefined);
     let busy = false;
     const sync = async () => {
       if (busy || !navigator.onLine) return;

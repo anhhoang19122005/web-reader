@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { preferenceStorage, readerStorage } from "./account-storage";
 import { isAmbientSound, type AmbientSound } from "./ambient-sounds";
 import { isReadingFont, type ReadingFont } from "./reading-fonts";
 
@@ -111,7 +112,12 @@ export const useReadingPreferences = create(persist(() => ({
   ready: false,
   syncStatus: "loading" as "loading" | "saved" | "pending" | "offline",
 }), {
-  name: "gac-sach-preferences", skipHydration: true,
+  name: preferenceStorage, skipHydration: true,
+  storage: createJSONStorage(() => ({
+    getItem: (name) => localStorage.getItem(readerStorage(name)),
+    setItem: (name, value) => localStorage.setItem(readerStorage(name), value),
+    removeItem: (name) => localStorage.removeItem(readerStorage(name)),
+  })),
   partialize: (state) => ({ ...Object.fromEntries(preferenceKeys.map((key) => [key, state[key]])), pending: state.pending }),
   merge: (saved, defaults) => {
     const value = saved as Record<string, unknown> | null;

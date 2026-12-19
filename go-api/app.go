@@ -139,23 +139,43 @@ func NewApp(ctx context.Context) (*App, error) {
 func (a *App) Close() error { return a.client.Disconnect(context.Background()) }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if a.config.AccessToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Reader-Token")), []byte(a.config.AccessToken)) != 1 {
-		if !a.signedAudioRequest(r) {
+	trusted := a.config.AccessToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Reader-Token")), []byte(a.config.AccessToken)) == 1
+	username := adminUsername
+	if trusted {
+		if account := r.Header.Get("X-Reader-Account"); account != "" {
+			if !accountNamePattern.MatchString(account) {
+				writeJSON(w, http.StatusUnauthorized, newAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "Tài khoản không hợp lệ."))
+				return
+			}
+			username = account
+		}
+	} else if a.config.AccessToken != "" {
+		signedUser, valid := a.signedAudioReader(r)
+		if !valid {
 			writeJSON(w, http.StatusUnauthorized, newAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "Không có quyền truy cập API."))
 			return
 		}
+		username = signedUser
 		// The signature is the credential, so any page holding the link may read it (player prefetch uses fetch).
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
+	r = r.WithContext(context.WithValue(r.Context(), readerContextKey{}, username))
 	if !a.allowCORS(w, r) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api")
-	if rewrittenPath := r.URL.Query().Get("__vercel_path"); rewrittenPath != "" {
+	if rewrittenPath := r.URL.Query().Get("__vercel_path"); rewrittenPath != "" && (trusted || a.config.AccessToken == "") {
 		path = rewrittenPath
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
+	}
+	if strings.HasPrefix(path, "/_account/") {
+		if !trusted || r.Header.Get("X-Reader-Account") == "" {
+			writeJSON(w, http.StatusUnauthorized, newAPIError(http.StatusUnauthorized, "UNAUTHORIZED", "Không có quyền truy cập API."))
+			return
+		}
+		path = strings.TrimPrefix(path, "/_account")
 	}
 	if path == "" {
 		path = "/"
@@ -166,6 +186,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && path == "/health":
 		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})
 		return
+	case trusted && r.Method == http.MethodPost && path == "/reader/authenticate":
+		err = a.authenticateAccount(w, r)
+	case trusted && (r.Method == http.MethodGet || r.Method == http.MethodPost) && path == "/reader/accounts":
+		err = a.accountsRoute(w, r)
 	case (r.Method == http.MethodGet || r.Method == http.MethodPatch) && path == "/reader/preferences":
 		err = a.preferencesRoute(w, r)
 	case r.Method == http.MethodPost && path == "/books/upload":
@@ -197,7 +221,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = a.ttsChunks(w, r, path)
 	case r.Method == http.MethodPost && path == "/tts/generate":
 		err = a.generateTTS(w, r)
-	case r.Method == http.MethodGet && strings.HasPrefix(path, "/tts/audio/"):
+	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(path, "/tts/audio/"):
 		err = a.ttsAudio(w, r, path)
 	default:
 		err = newAPIError(http.StatusNotFound, "NOT_FOUND", "Không tìm thấy API.")

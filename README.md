@@ -1,8 +1,8 @@
 # Novel Reader
 
-## Bản Go dùng cho Vercel
+## Chạy Reader trên Windows
 
-### Bản cá nhân: web Vercel, API/Piper trên máy Windows
+### Web trên Vercel, API và TTS trên máy Windows
 
 Mọi thứ chạy bằng một file `reader.ps1` tại thư mục Reader. Trên máy Windows mới
 chỉ cần thư mục Reader và file `.env` (chép từ `.env.example`); script tự cài
@@ -22,23 +22,36 @@ Máy phải bật và có Internet khi đọc. Quick Tunnel có URL tạm thời
 khởi động lại; `-Publish` cập nhật địa chỉ mới và redeploy web. Để dùng hostname
 ổn định lâu dài cần cấu hình named tunnel với domain riêng.
 
-Tài khoản `reader` và mật khẩu tự tạo nằm trong `.reader-deploy/login.txt`.
-Không commit hoặc chia sẻ `.reader-deploy/credentials.json`: nó chứa khóa API.
-Khóa chỉ đặt phía server của Vercel, không có trong JavaScript frontend.
 Lần đầu script mở `vercel login` và tự link project `web-reader`.
 `-Tunnel` chỉ chạy API + tunnel mà không redeploy; `-Restart` build lại API
 sau khi sửa backend.
 
-Không cấu hình `READER_ACCESS_TOKEN` thì API local vẫn giữ hành vi cũ; chỉ
-API dành cho tunnel mới bật bảo vệ token. Mật khẩu web dùng HTTP Basic qua HTTPS.
+### Chạy local hoặc tự host
+
+Mở `reader.cmd` để chọn chế độ. Dev chạy web ở `http://localhost:3000/library`
+và Go API ở `http://localhost:8081/api`. Self-host chạy web và API trên cùng máy.
+Chọn **Domain** và đặt `READER_DOMAIN` trong `.env` nếu dùng tên miền Cloudflare riêng.
+
+Sau khi pull bản cập nhật có thay đổi dependency, cài lại web theo lockfile từ thư mục gốc:
 
 ```powershell
-.\reader.ps1
+npm.cmd --prefix web ci
 ```
 
-Không có tham số là chế độ dev: chạy migration MongoDB Atlas, Go API tại `http://localhost:8081/api` và web tại `http://localhost:3000`. Backend duy nhất nằm trong [`go-api`](go-api/README.md), dùng Edge-TTS trực tiếp bằng Go và thêm SaydiVoice khi có `SAYDI_API_KEYS`, cùng cấu hình deploy Vercel + Supabase.
+Bản này dùng Go 1.27.5 và Next.js 16.5.3. Launcher ghim VieNeu 3.8.7 cho lần cài mới.
+Mở lại Reader để nạp bản Go và web mới. Với Vercel, chạy `.\reader.ps1 -Restart -Publish`.
+Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 
-Mở `http://localhost:3000/library` để upload EPUB/PDF, chọn chapter và đọc. Tiến độ, dấu trang, theme, cỡ chữ và player TTS được lưu theo user mặc định single-user.
+### Tài khoản và đồng bộ dữ liệu
+
+1. Dùng địa chỉ, tên đăng nhập admin `reader` và mật khẩu trong `.reader-deploy/login.txt`. Có thể đặt `READER_WEB_PASSWORD` trong `.env` để chọn mật khẩu admin. Giữ riêng các tệp này và `.reader-deploy/credentials.json`.
+2. Từ thư viện, mở **Tài khoản** để tạo tài khoản riêng cho từng người. Tài khoản mới bắt đầu với thư viện trống. Sách, tiến độ, dấu trang và tùy chỉnh hiện có vẫn mở được bằng `reader`.
+3. Đăng nhập cùng tài khoản trên thiết bị khác để thấy thư viện và dữ liệu đọc đã đồng bộ. Chương đã tải nằm trên thiết bị đã mở chương đó. Tiến độ đọc offline được gửi lên khi thiết bị có mạng trở lại.
+
+Launcher giữ khóa API phía máy chủ. Khi tự chạy Go API trong môi trường dev
+mà chưa đặt `READER_ACCESS_TOKEN`, API vẫn dùng chế độ local một người.
+
+### Audio và kiểm thử
 
 Go API dùng Edge-TTS miễn phí với giọng `vi-VN-HoaiMyNeural` và `vi-VN-NamMinhNeural`; Edge-TTS cần Internet nhưng không cần API key. SaydiVoice nhận nhiều key qua `SAYDI_API_KEYS` (phân cách bằng dấu phẩy), vẫn hỗ trợ `SAYDI_API_KEY` cho cấu hình cũ, và tự xoay key khi quota, lỗi xác thực hoặc rate limit. MongoDB lưu audio đã tạo trong `audio_chunks`; TanStack Query giữ URL trong 24 giờ, còn player tải sẵn tối đa ba đoạn audio gần vị trí đang nghe. Âm lượng chỉ chỉnh lúc phát.
 
@@ -46,7 +59,7 @@ Khi có `SAYDI_API_KEYS`, player tự tải danh sách voice tiếng Việt từ
 
 Các API chính: `POST /api/books/upload`, `GET /api/books`, `GET /api/books/{bookId}/chapters/{chapterId}`, `GET|PUT /api/reader/progress/{bookId}`, `GET|POST|DELETE /api/reader/bookmarks/...`, `GET /api/tts/voices`, `GET /api/tts/chunks/{chapterId}`, `POST /api/tts/generate`, `GET /api/tts/audio/{audioChunkId}`.
 
-Go API tự migration index MongoDB cho thư viện, tiến độ đọc, TTS cache và bookmark. Kiểm tra bằng `cd go-api; go test ./...` và `cd web; npm run lint; npm run build`.
+Go API tạo index MongoDB cho thư viện, tiến độ đọc, TTS cache và bookmark. Chạy `go test ./...` trong `go-api`. Bài kiểm thử cô lập tài khoản dùng một cơ sở dữ liệu MongoDB tạm khi đặt `READER_ACCOUNT_INTEGRATION_TEST=true` và cung cấp `MONGODB_URI`. Trong `web`, chạy `npm.cmd run lint` và `npm.cmd run build`. Cấu hình backend nằm trong [README của Go API](go-api/README.md).
 
 ### Âm nền miễn phí
 Trong Reader, mở **Aa → Không gian đọc**, chọn một trong 8 âm: nhiễu nâu, trắng, hồng, quạt đều, mưa nhẹ, gió nhẹ, sóng biển hoặc suối chảy, rồi bấm **Bật âm nền**. Âm thiên nhiên là mô phỏng; mọi âm được tạo ngay trong trình duyệt, không cần key, tệp âm hoặc dịch vụ. Âm nền giảm tự động khi giọng đọc phát, tiếp tục qua chương, và reload luôn im lặng. Lựa chọn âm/âm lượng đồng bộ qua API tùy chỉnh; trạng thái bật chỉ giữ trong phiên.

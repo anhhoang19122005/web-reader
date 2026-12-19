@@ -254,8 +254,8 @@ function Start-VieNeu {
         $git = Use-Tool 'git' 'Git.Git'
         Write-Host 'Đang tải VieNeu-TTS...'
         & $git clone --quiet https://github.com/pnnbao97/VieNeu-TTS.git $repo
-        # Commit đã kiểm tra với /health (sample_rate, max_streams) mà Go API cần.
-        if ($LASTEXITCODE -eq 0) { & $git -C $repo checkout --quiet 8534432 }
+        # VieNeu 3.8.7 giữ hợp đồng /health, /v1/voices và /v1/audio/speech của Go API.
+        if ($LASTEXITCODE -eq 0) { & $git -C $repo checkout --quiet e5013a1cadc2c754e292edc89bc7da0abfb42c96 }
         if ($LASTEXITCODE -ne 0) { throw 'Không tải được VieNeu-TTS.' }
     }
     $python = Join-Path $repo '.venv\Scripts\python.exe'
@@ -419,6 +419,18 @@ if ($env:VIENEU_API_URL) {
     try { Start-VieNeuMemoryLog } catch { Write-Warning "Không ghi được RAM VieNeu: $($_.Exception.Message)" }
 }
 
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$credentialsPath = Join-Path $work 'credentials.json'
+if (-not (Test-Path -LiteralPath $credentialsPath)) {
+    $credentials = @{ username = 'reader'; password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)); apiToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) }
+    $credentials | ConvertTo-Json | Set-Content -LiteralPath $credentialsPath -Encoding utf8
+}
+$credentials = Get-Content -LiteralPath $credentialsPath -Raw | ConvertFrom-Json
+$env:READER_ACCESS_TOKEN = $credentials.apiToken
+$env:API_ACCESS_TOKEN = $credentials.apiToken
+if (-not $env:READER_WEB_PASSWORD) { $env:READER_WEB_PASSWORD = $credentials.password }
+$env:NEXT_PUBLIC_API_BASE_URL = '/api'
+
 if (-not ($Tunnel -or $Publish -or $SelfHost)) {
     # --- Dev: Go API + Next.js, mỗi cái một cửa sổ (kế thừa biến môi trường ở trên) ---
     $listener = Get-NetTCPConnection -LocalPort 8081 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -433,7 +445,8 @@ if (-not ($Tunnel -or $Publish -or $SelfHost)) {
         Push-Location $webPath
         try { & $npm install; if ($LASTEXITCODE -ne 0) { throw 'Không cài được dependency cho web.' } } finally { Pop-Location }
     }
-    $env:NEXT_PUBLIC_API_BASE_URL = 'http://localhost:8081/api'
+    $env:API_INTERNAL_URL = 'http://127.0.0.1:8081/api'
+    Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
     $env:AUTO_MIGRATE = 'true'
     $env:PORT = '8081'
     Start-Process pwsh -WorkingDirectory (Join-Path $root 'go-api') -ArgumentList @('-NoExit', '-NoProfile', '-Command', "& '$go' run ./cmd/local")
@@ -441,26 +454,20 @@ if (-not ($Tunnel -or $Publish -or $SelfHost)) {
     Start-Process pwsh -WorkingDirectory $webPath -ArgumentList @('-NoExit', '-NoProfile', '-Command', "& '$npm' run dev")
     Write-Host 'Go API: http://localhost:8081/api/health'
     Write-Host 'Web: http://localhost:3000/library'
+    @('Website: http://localhost:3000/library', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
+    Write-Host "Tài khoản web nằm trong: $(Join-Path $work 'login.txt')"
     Stop-Step
     return
 }
 
 # --- Tunnel/Publish: API riêng có token + Cloudflare Quick Tunnel (+ Vercel) ---
-New-Item -ItemType Directory -Force -Path $work | Out-Null
 $statePath = Join-Path $work 'state.json'
 if (-not $PSBoundParameters.ContainsKey('Port') -and (Test-Path -LiteralPath $statePath)) {
     $savedPort = (Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).port
     if ($savedPort -ge 1 -and $savedPort -le 65535) { $Port = [int]$savedPort }
 }
-$credentialsPath = Join-Path $work 'credentials.json'
-if (-not (Test-Path -LiteralPath $credentialsPath)) {
-    $credentials = @{ username = 'reader'; password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)); apiToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) }
-    $credentials | ConvertTo-Json | Set-Content -LiteralPath $credentialsPath -Encoding utf8
-}
-$credentials = Get-Content -LiteralPath $credentialsPath -Raw | ConvertFrom-Json
-@('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($credentials.password)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
+@('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
 $env:PORT = [string]$Port
-$env:READER_ACCESS_TOKEN = $credentials.apiToken
 $localApiUrl = "http://127.0.0.1:$Port"
 $headers = @{ 'X-Reader-Token' = $credentials.apiToken }
 $healthy = Test-ApiHealth $localApiUrl $headers
@@ -505,15 +512,9 @@ if ($SelfHost) {
         if ($old -and $old.CommandLine -like '*next*start*') { Stop-Process -Id $old.ProcessId; Wait-Process -Id $old.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }
     }
     if (Get-NetTCPConnection -LocalPort $webPort -State Listen -ErrorAction SilentlyContinue) { throw "Port $webPort đã được dùng bởi process khác. Không tự dừng process." }
-    $env:NEXT_PUBLIC_API_BASE_URL = '/api'
     Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
     $env:API_INTERNAL_URL = "$localApiUrl/api"
-    $env:API_ACCESS_TOKEN = $credentials.apiToken
-    $env:READER_WEB_PASSWORD = $credentials.password
-    # Chủ máy đã chọn bỏ mật khẩu cho web tự host: ai có link tunnel cũng vào được (kể cả xoá truyện, dùng GPU).
-    # Riêng tên miền cố định thì dễ bị dò ra nên luôn giữ mật khẩu.
-    $env:READER_WEB_PUBLIC = if ($Domain) { 'false' } else { 'true' }
-    # Đổi chế độ: tắt tunnel cũ trước khi chạy web, kẻo tên miền trỏ vào web không mật khẩu.
+    # Đổi chế độ: tắt tunnel cũ trước khi chạy web.
     $domainUrl = if ($Domain) { "https://$($env:READER_DOMAIN)" }
     $savedTunnel = if ($webState.tunnelPid) { Get-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'cloudflared' }
     $sameMode = if ($Domain) { $webState.tunnelUrl -eq $domainUrl } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
@@ -532,7 +533,7 @@ if ($SelfHost) {
     $ready = $false
     for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
         Start-Sleep -Seconds 1
-        # 401 = web đã chạy và đang hỏi mật khẩu.
+        # Trang thư viện chuyển sang trang đăng nhập khi chưa có phiên.
         try { $ready = (Invoke-WebRequest "$webUrl/library" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode -in 200, 401 } catch {}
         if (-not $ready -and $web.HasExited) { throw 'Web không khởi động được. Xem .reader-deploy/web.stderr.log.' }
     }
@@ -618,13 +619,12 @@ if ($SelfHost) {
         $webTunnelPid = $tunnelProcess.Id
     }
     @{ tunnelUrl = $webTunnelUrl; tunnelPid = $webTunnelPid; webPid = $web.Id } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
-    $login = if ($Domain) { 'Username: reader', "Password: $($credentials.password)" } else { 'Không cần mật khẩu (READER_WEB_PUBLIC=true).' }
-    @("Website: $webTunnelUrl/library") + $login | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
+    @("Website: $webTunnelUrl/library", 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
     # Nối thêm vào lịch sử, chỉ khi URL khác dòng cuối (tunnel cũ được tái dùng thì không lặp).
     $historyPath = Join-Path $work 'tunnel-history.txt'
     $lastLine = if (Test-Path -LiteralPath $historyPath) { Get-Content -LiteralPath $historyPath -Tail 1 } else { '' }
     if ($lastLine -notlike "*$webTunnelUrl*") { Add-Content -LiteralPath $historyPath -Value "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $webTunnelUrl/library" -Encoding utf8 }
-    Write-Host "Web (chạy trên máy này, $(if ($Domain) { 'đăng nhập theo .reader-deploy\login.txt' } else { 'không mật khẩu' })): $webTunnelUrl/library"
+    Write-Host "Web (chạy trên máy này, đăng nhập theo .reader-deploy\login.txt): $webTunnelUrl/library"
     # Mở trang đọc bằng Edge ở chế độ app (cửa sổ gọn, không thanh địa chỉ/tab).
     $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($edge) { Start-Process -FilePath $edge -ArgumentList "--app=$webTunnelUrl/library" }
@@ -678,7 +678,7 @@ if ($Publish) {
             vercel link --yes --project web-reader; if ($LASTEXITCODE -ne 0) { throw 'Không link được project Vercel web-reader.' }
         }
         # Audio tải thẳng từ tunnel bằng link có chữ ký, không đi qua proxy Vercel (tốn băng thông/function).
-        $variables = @{ NEXT_PUBLIC_API_BASE_URL = '/api'; NEXT_PUBLIC_AUDIO_BASE_URL = "$tunnelUrl/api"; API_INTERNAL_URL = "$tunnelUrl/api"; API_ACCESS_TOKEN = $credentials.apiToken; READER_WEB_PASSWORD = $credentials.password }
+        $variables = @{ NEXT_PUBLIC_API_BASE_URL = '/api'; NEXT_PUBLIC_AUDIO_BASE_URL = "$tunnelUrl/api"; API_INTERNAL_URL = "$tunnelUrl/api"; API_ACCESS_TOKEN = $credentials.apiToken; READER_WEB_PASSWORD = $env:READER_WEB_PASSWORD }
         foreach ($name in @('NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY')) {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { $variables[$name] = $value }

@@ -85,13 +85,13 @@ func (a *App) preferencesRoute(w http.ResponseWriter, r *http.Request) *apiError
 			return newAPIError(400, "VALIDATION_ERROR", "Trường hoặc giá trị tùy chỉnh không hợp lệ.")
 		}
 		set["updatedAt"] = time.Now().UTC()
-		_, err := collection.UpdateOne(r.Context(), bson.M{"_id": singleUserID}, bson.M{"$set": set}, options.UpdateOne().SetUpsert(true))
+		_, err := collection.UpdateOne(r.Context(), bson.M{"_id": readerID(r.Context())}, bson.M{"$set": set}, options.UpdateOne().SetUpsert(true))
 		if err != nil {
 			return databaseError(err)
 		}
 	}
 	var document preferencesDocument
-	err := collection.FindOne(r.Context(), bson.M{"_id": singleUserID}).Decode(&document)
+	err := collection.FindOne(r.Context(), bson.M{"_id": readerID(r.Context())}).Decode(&document)
 	if err != nil && !errorsIsNoRows(err) {
 		return databaseError(err)
 	}

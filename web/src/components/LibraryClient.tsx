@@ -51,7 +51,7 @@ export function LibraryClient() {
     .filter((book) => !needle || fold(`${book.title} ${book.author ?? ""}`).includes(needle))
     .sort((a, b) => sort === "title" ? a.title.localeCompare(b.title, "vi") : sort === "progress" ? b.progressPercent - a.progressPercent : sort === "chapters" ? b.chapterCount - a.chapterCount : 0);
   return <main className="min-h-screen app-surface">
-    <header className="site-header"><span className="wordmark">Gác Sách</span><Link href="/offline" className="subtle">Sách offline</Link></header>
+    <header className="site-header"><span className="wordmark">Gác Sách</span><nav className="flex items-center gap-4"><Link href="/offline" className="subtle">Sách offline</Link><Link href="/account" className="subtle">Tài khoản</Link></nav></header>
     <section className="mx-auto max-w-5xl px-5 py-12 md:px-8">
       <div className="library-intro"><h1 className="section-title">Một góc yên, một câu chuyện.</h1><p>Những cuốn sách của bạn, luôn ở đây. Đọc vài trang hoặc để một giọng kể đưa bạn đi xa hơn.</p></div>
       {recent && <section className="continue-book" aria-label="Đọc gần đây"><BookMark title={recent.title} bookId={recent.id} hasCover={recent.hasCover} /><div><p className="subtle">Trở lại câu chuyện đang đọc</p><h2 className="book-title mt-2">{recent.title}</h2><p className="subtle mt-1">{recent.continueChapterTitle || "Chương đang đọc"} · {recent.progressPercent}% cả sách</p></div><Link className="primary-button" href={recent.continueChapterId ? `/reader/${recent.id}/${recent.continueChapterId}` : `/library/${recent.id}`}>Đọc tiếp{recent.continueChapterNumber ? ` · Chương ${recent.continueChapterNumber}` : ""}</Link></section>}

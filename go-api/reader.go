@@ -39,7 +39,7 @@ func (a *App) getProgress(w http.ResponseWriter, r *http.Request, requestPath st
 	}
 	progress := readingProgress{BookID: bookID}
 	var document mongoProgress
-	err = a.collection(progressCollection).FindOne(r.Context(), bson.M{"userId": singleUserID, "bookId": bookID.String()}).Decode(&document)
+	err = a.collection(progressCollection).FindOne(r.Context(), bson.M{"userId": readerID(r.Context()), "bookId": bookID.String()}).Decode(&document)
 	if errorsIsNoRows(err) {
 		writeJSON(w, http.StatusOK, progress)
 		return nil
@@ -90,11 +90,12 @@ func (a *App) saveProgress(w http.ResponseWriter, r *http.Request, requestPath s
 }
 
 func (a *App) advanceProgress(ctx context.Context, bookID uuid.UUID, chapter mongoChapter, position int) (mongoProgress, error) {
-	filter := bson.M{"userId": singleUserID, "bookId": bookID.String()}
+	userID := readerID(ctx)
+	filter := bson.M{"userId": userID, "bookId": bookID.String()}
 	for {
 		var saved mongoProgress
 		err := a.collection(progressCollection).FindOne(ctx, filter).Decode(&saved)
-		next := mongoProgress{ID: singleUserID + ":" + bookID.String(), UserID: singleUserID, BookID: bookID.String(), ChapterID: chapter.ID, CharacterPosition: position, UpdatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+		next := mongoProgress{ID: userID + ":" + bookID.String(), UserID: userID, BookID: bookID.String(), ChapterID: chapter.ID, CharacterPosition: position, UpdatedAt: time.Now().UTC().Truncate(time.Millisecond)}
 		if errorsIsNoRows(err) {
 			_, err = a.collection(progressCollection).InsertOne(ctx, next)
 			if mongo.IsDuplicateKeyError(err) {
@@ -123,7 +124,7 @@ func (a *App) advanceProgress(ctx context.Context, bookID uuid.UUID, chapter mon
 		}
 		// Only replace the position we compared; retry if another request advanced it.
 		result, err := a.collection(progressCollection).ReplaceOne(ctx, bson.M{
-			"userId": singleUserID, "bookId": bookID.String(), "chapterId": saved.ChapterID, "characterPosition": saved.CharacterPosition,
+			"userId": userID, "bookId": bookID.String(), "chapterId": saved.ChapterID, "characterPosition": saved.CharacterPosition,
 		}, next)
 		if err != nil {
 			return mongoProgress{}, err
@@ -163,7 +164,7 @@ func (a *App) listBookmarks(w http.ResponseWriter, r *http.Request, bookID uuid.
 	if owned := a.ownedBook(r.Context(), bookID); owned != nil {
 		return owned
 	}
-	cursor, err := a.collection(bookmarkCollection).Find(r.Context(), bson.M{"userId": singleUserID, "bookId": bookID.String()}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}))
+	cursor, err := a.collection(bookmarkCollection).Find(r.Context(), bson.M{"userId": readerID(r.Context()), "bookId": bookID.String()}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}))
 	if err != nil {
 		return databaseError(err)
 	}
@@ -224,7 +225,7 @@ func (a *App) createBookmark(w http.ResponseWriter, r *http.Request, bookID uuid
 	}
 	createdAt := time.Now().UTC()
 	value := bookmark{ID: uuid.New(), ChapterID: request.ChapterID, CharacterPosition: request.CharacterPosition, Note: request.Note, Excerpt: bookmarkExcerpt(chapter.PlainText, request.CharacterPosition), ChapterTitle: chapter.Title, CreatedAt: createdAt}
-	document := mongoBookmark{ID: value.ID.String(), UserID: singleUserID, BookID: bookID.String(), ChapterID: value.ChapterID.String(), CharacterPosition: value.CharacterPosition, Note: value.Note, Excerpt: value.Excerpt, ChapterTitle: value.ChapterTitle, CreatedAt: value.CreatedAt}
+	document := mongoBookmark{ID: value.ID.String(), UserID: readerID(r.Context()), BookID: bookID.String(), ChapterID: value.ChapterID.String(), CharacterPosition: value.CharacterPosition, Note: value.Note, Excerpt: value.Excerpt, ChapterTitle: value.ChapterTitle, CreatedAt: value.CreatedAt}
 	if _, err := a.collection(bookmarkCollection).InsertOne(r.Context(), document); err != nil {
 		return databaseError(err)
 	}
@@ -233,7 +234,7 @@ func (a *App) createBookmark(w http.ResponseWriter, r *http.Request, bookID uuid
 }
 
 func (a *App) deleteBookmark(w http.ResponseWriter, r *http.Request, bookID, bookmarkID uuid.UUID) *apiError {
-	result, err := a.collection(bookmarkCollection).DeleteOne(r.Context(), bson.M{"_id": bookmarkID.String(), "userId": singleUserID, "bookId": bookID.String()})
+	result, err := a.collection(bookmarkCollection).DeleteOne(r.Context(), bson.M{"_id": bookmarkID.String(), "userId": readerID(r.Context()), "bookId": bookID.String()})
 	if err != nil {
 		return databaseError(err)
 	}
