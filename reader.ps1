@@ -5,6 +5,8 @@
 #   .\reader.ps1 -Restart -Publish   Sau khi sửa backend: build lại API đang chạy
 #   .\reader.ps1 -Restart -SelfHost  Không dùng Vercel: web Next.js chạy trên máy này, tunnel trỏ thẳng vào web
 #   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
+#   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
+#   .\reader.ps1 -Stop               Dừng mọi thứ script chạy ngầm: tunnel, web, API, VieNeu
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
@@ -14,6 +16,8 @@ param(
     [switch]$Restart,
     [switch]$SelfHost,
     [switch]$Tailscale,
+    [switch]$Domain,
+    [switch]$Stop,
     [ValidateRange(1, 65535)][int]$Port = 8083,
     # Nội bộ: dọn binary/log cũ của chế độ tunnel (tests/cleanup-reader-home.Tests.ps1 gọi trực tiếp).
     [switch]$Cleanup,
@@ -134,6 +138,39 @@ if ($Cleanup) {
     Invoke-DeployCleanup $DeployDirectory -Retire:$RetireProcesses -OldPort $PreviousPort -OldTunnelPid $PreviousTunnelPid
     return
 }
+
+# Nhận diện theo đường dẫn/tham số riêng của Reader, không theo PID đã lưu (PID có thể đã cấp cho process khác).
+# Tunnel dừng trước để Internet ngắt ngay. Cửa sổ dev (8081/3000) do bạn tự đóng.
+function Stop-Reader {
+    $all = @(Get-CimInstance Win32_Process)
+    $venv = Join-Path $root 'test\VieNeu-TTS\.venv\'
+    $vieneu = @($all | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($venv, 'OrdinalIgnoreCase') -and $_.CommandLine -like '*apps.openai_speech*' })
+    # python.exe trong .venv chỉ là launcher; server thật là process con.
+    $vieneu += @($all | Where-Object { $_.ParentProcessId -in $vieneu.ProcessId -and $_.CommandLine -like '*apps.openai_speech*' })
+    $groups = [ordered]@{
+        'Tunnel' = @($all | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml'))) })
+        'Web'    = @($all | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*node_modules/next/dist/bin/next start -p 3100 -H 127.0.0.1*' })
+        'API'    = @($all | Where-Object { $_.ExecutablePath -and (Split-Path $_.ExecutablePath) -eq $work -and $_.Name -match '^reader-home-api(?:-\d+)?\.exe$' })
+        'VieNeu' = $vieneu
+    }
+    $tailscale = Get-Command tailscale -ErrorAction SilentlyContinue
+    if ($tailscale -and ((& $tailscale.Source funnel status 2>$null) -join "`n") -match '127\.0\.0\.1:3100') {
+        & $tailscale.Source funnel --https=443 off | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Host 'Tailscale Funnel: đã tắt.' } else { Write-Warning 'Không tắt được Tailscale Funnel.' }
+    }
+    $failed = $false
+    foreach ($name in $groups.Keys) {
+        $ids = @($groups[$name].ProcessId | Where-Object { $_ })
+        if (-not $ids.Count) { Write-Host "${name}: không chạy."; continue }
+        Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $ids -Timeout 10 -ErrorAction SilentlyContinue
+        $left = @(Get-Process -Id $ids -ErrorAction SilentlyContinue)
+        if ($left.Count) { $failed = $true; Write-Warning "${name}: chưa dừng được PID $($left.Id -join ', ')." } else { Write-Host "${name}: đã dừng." }
+    }
+    if ($failed) { throw 'Còn process chưa dừng được.' }
+}
+
+if ($Stop) { Stop-Reader; return }
 
 # Piper: piper.exe + 2 giọng Việt (~63MB/giọng), tự tải lần đầu. PIPER_ENABLED=false để bỏ qua.
 function Initialize-Piper {
@@ -290,6 +327,53 @@ while (`$true) {
     $logger.Id | Set-Content -LiteralPath $pidPath
 }
 
+# Tunnel cố định 'novel-reader' cho tên miền riêng. Luôn truyền --config riêng để không dính
+# ~/.cloudflared/config.yml (có thể đang phục vụ dự án khác). Trả về đường dẫn config để chạy tunnel.
+function Initialize-DomainTunnel([string]$Cloudflared, [string]$HostName, [string]$ServiceUrl) {
+    $name = 'novel-reader'
+    $config = Join-Path $work 'domain-tunnel.yml'
+    # cloudflared ghi file này chỉ đọc và không ghi đè, nên phải xoá bằng -Force.
+    $credentialsFile = Join-Path $work 'domain-tunnel.json'
+    Set-Content -LiteralPath $config -Value 'no-autoupdate: true' -Encoding ascii
+    if (-not (Test-Path -LiteralPath (Join-Path $HOME '.cloudflared\cert.pem'))) {
+        Write-Host 'Chưa đăng nhập Cloudflare: chọn tên miền của bạn trong trình duyệt vừa mở...'
+        & $Cloudflared tunnel login | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Đăng nhập Cloudflare thất bại.' }
+    }
+    $listed = & $Cloudflared tunnel --config $config list --name $name --output json
+    if ($LASTEXITCODE -ne 0) { throw 'Không đọc được danh sách tunnel Cloudflare.' }
+    $tunnel = ($listed -join "`n") | ConvertFrom-Json | Select-Object -First 1
+    if (-not $tunnel) {
+        if (Test-Path -LiteralPath $credentialsFile) { Remove-Item -LiteralPath $credentialsFile -Force }
+        & $Cloudflared tunnel --config $config create --credentials-file $credentialsFile $name | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Không tạo được tunnel $name." }
+        $tunnel = ((& $Cloudflared tunnel --config $config list --name $name --output json) -join "`n") | ConvertFrom-Json | Select-Object -First 1
+        if (-not $tunnel) { throw "Không tìm thấy tunnel $name vừa tạo." }
+    }
+    # Máy khác, hoặc tunnel đã bị xoá rồi tạo lại: tải lại credentials của đúng tunnel.
+    $saved = if (Test-Path -LiteralPath $credentialsFile) { (Get-Content -LiteralPath $credentialsFile -Raw | ConvertFrom-Json).TunnelID }
+    if ($saved -ne $tunnel.id) {
+        if (Test-Path -LiteralPath $credentialsFile) { Remove-Item -LiteralPath $credentialsFile -Force }
+        & $Cloudflared tunnel --config $config token --cred-file $credentialsFile $tunnel.id | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Không tải được credentials của tunnel $name." }
+    }
+    # Không dùng --overwrite-dns: bản ghi có sẵn có thể thuộc dịch vụ khác.
+    $route = (& $Cloudflared tunnel --config $config route dns $tunnel.id $HostName 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "Không trỏ được DNS cho $HostName (có thể đã có bản ghi khác, hãy đổi tên hoặc xoá bản ghi đó): $route" }
+    # Sai tên miền thì cloudflared vẫn báo thành công nhưng tạo reader.a.com.b.com.
+    if ($route -notmatch "(^|\s)$([regex]::Escape($HostName))(\s|$)") { throw "$HostName không thuộc tên miền đã đăng nhập. Xoá bản ghi DNS vừa tạo, xoá ~/.cloudflared/cert.pem rồi chạy lại để chọn đúng tên miền: $route" }
+    @(
+        'no-autoupdate: true'
+        "tunnel: $($tunnel.id)"
+        "credentials-file: '$($credentialsFile.Replace("'", "''"))'"
+        'ingress:'
+        "  - hostname: $HostName"
+        "    service: $ServiceUrl"
+        '  - service: http_status:404'
+    ) | Set-Content -LiteralPath $config -Encoding utf8
+    return $config
+}
+
 function Test-ApiHealth([string]$Url, [hashtable]$Headers, [int]$Timeout = 2) {
     try { return (Invoke-RestMethod -Uri "$Url/api/health" -Headers $Headers -TimeoutSec $Timeout).status -eq 'UP' } catch { return $false }
 }
@@ -313,6 +397,15 @@ foreach ($line in Get-Content -LiteralPath $envFile) {
     }
 }
 if ([string]::IsNullOrWhiteSpace($env:MONGODB_URI)) { throw 'Thiếu MONGODB_URI trong .env.' }
+if ($Tailscale -and -not $SelfHost) { throw '-Tailscale phải đi cùng -SelfHost.' }
+if ($Domain) {
+    if (-not $SelfHost -or $Tailscale) { throw '-Domain phải đi cùng -SelfHost và không dùng chung với -Tailscale.' }
+    $askDomain = [string]::IsNullOrWhiteSpace($env:READER_DOMAIN)
+    if ($askDomain) { $env:READER_DOMAIN = Read-Host 'Địa chỉ web trên tên miền Cloudflare của bạn (ví dụ reader.tenmien.com)' }
+    $env:READER_DOMAIN = $env:READER_DOMAIN.Trim().ToLowerInvariant()
+    if ($env:READER_DOMAIN -notmatch '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$') { throw "READER_DOMAIN không hợp lệ: '$($env:READER_DOMAIN)'. Chỉ ghi tên, không có https:// hay dấu /." }
+    if ($askDomain) { Add-Content -LiteralPath $envFile -Value "`nREADER_DOMAIN=$($env:READER_DOMAIN)" -Encoding utf8 }
+}
 Write-Step 'Kiểm tra/cài Go'
 $go = Use-Tool 'go' 'GoLang.Go'
 Write-Step 'Chuẩn bị giọng Piper (lần đầu tải ~130MB)'
@@ -326,7 +419,6 @@ if ($env:VIENEU_API_URL) {
     try { Start-VieNeuMemoryLog } catch { Write-Warning "Không ghi được RAM VieNeu: $($_.Exception.Message)" }
 }
 
-if ($Tailscale -and -not $SelfHost) { throw '-Tailscale phải đi cùng -SelfHost.' }
 if (-not ($Tunnel -or $Publish -or $SelfHost)) {
     # --- Dev: Go API + Next.js, mỗi cái một cửa sổ (kế thừa biến môi trường ở trên) ---
     $listener = Get-NetTCPConnection -LocalPort 8081 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -419,7 +511,13 @@ if ($SelfHost) {
     $env:API_ACCESS_TOKEN = $credentials.apiToken
     $env:READER_WEB_PASSWORD = $credentials.password
     # Chủ máy đã chọn bỏ mật khẩu cho web tự host: ai có link tunnel cũng vào được (kể cả xoá truyện, dùng GPU).
-    $env:READER_WEB_PUBLIC = 'true'
+    # Riêng tên miền cố định thì dễ bị dò ra nên luôn giữ mật khẩu.
+    $env:READER_WEB_PUBLIC = if ($Domain) { 'false' } else { 'true' }
+    # Đổi chế độ: tắt tunnel cũ trước khi chạy web, kẻo tên miền trỏ vào web không mật khẩu.
+    $domainUrl = if ($Domain) { "https://$($env:READER_DOMAIN)" }
+    $savedTunnel = if ($webState.tunnelPid) { Get-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'cloudflared' }
+    $sameMode = if ($Domain) { $webState.tunnelUrl -eq $domainUrl } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
+    if ($savedTunnel -and -not $sameMode) { Stop-Process -Id $savedTunnel.Id; $savedTunnel = $null }
     Write-Step 'Cài và build web (lần đầu có thể vài phút)'
     Push-Location $webPath
     try {
@@ -429,6 +527,8 @@ if ($SelfHost) {
     # node trực tiếp (không qua npm) để PID lưu lại đúng là process web, dừng được ở lần sau.
     Write-Step 'Chạy web'
     $web = Start-Process -FilePath $node -ArgumentList @('node_modules/next/dist/bin/next', 'start', '-p', $webPort, '-H', '127.0.0.1') -WorkingDirectory $webPath -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $work 'web.stdout.log') -RedirectStandardError (Join-Path $work 'web.stderr.log')
+    # Lưu PID ngay: nếu bước tunnel lỗi, lần chạy sau vẫn dừng được web này.
+    @{ tunnelUrl = $(if ($savedTunnel) { $webState.tunnelUrl }); tunnelPid = $savedTunnel.Id; webPid = $web.Id } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
     $ready = $false
     for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
         Start-Sleep -Seconds 1
@@ -439,12 +539,12 @@ if ($SelfHost) {
     if (-not $ready) { throw 'Web chưa sẵn sàng. Xem .reader-deploy/web.stderr.log.' }
     $webTunnelUrl = $null
     $alive = $false
-    if (-not $Tailscale -and $webState.tunnelPid -and (Get-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue).ProcessName -eq 'cloudflared') {
+    if ($savedTunnel) {
         # Cloudflare expires quick tunnels while cloudflared keeps running, so probe the public URL too.
-        try { $alive = (Invoke-WebRequest -UseBasicParsing -Uri "$($webState.tunnelUrl)/library" -TimeoutSec 15).StatusCode -eq 200 } catch { }
+        try { $alive = (Invoke-WebRequest -UseBasicParsing -Uri "$($webState.tunnelUrl)/library" -TimeoutSec 15 -SkipHttpErrorCheck).StatusCode -in 200, 401 } catch { }
         if (-not $alive) { Stop-Process -Id $webState.tunnelPid -ErrorAction SilentlyContinue }
     }
-    Write-Step $(if ($Tailscale) { 'Bật Tailscale Funnel' } else { 'Mở Cloudflare tunnel' })
+    Write-Step $(if ($Tailscale) { 'Bật Tailscale Funnel' } elseif ($Domain) { "Mở tunnel cho $($env:READER_DOMAIN)" } else { 'Mở Cloudflare tunnel' })
     if ($Tailscale) {
         # Funnel do tailscaled giữ (không có process con để quản lý), nên không lưu PID.
         $tailscaleExe = Use-Tool 'tailscale' 'Tailscale.Tailscale'
@@ -481,6 +581,26 @@ if ($SelfHost) {
     } elseif ($alive) {
         $webTunnelUrl = $webState.tunnelUrl
         $webTunnelPid = $webState.tunnelPid
+    } elseif ($Domain) {
+        $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
+        $domainConfig = Initialize-DomainTunnel $cloudflared $env:READER_DOMAIN $webUrl
+        $log = Join-Path $work 'domain-tunnel.log'
+        $tunnelProcess = Start-Process -FilePath $cloudflared -ArgumentList @('tunnel', '--config', "`"$domainConfig`"", 'run') -WindowStyle Hidden -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.stdout"
+        $webTunnelUrl = $domainUrl
+        $webTunnelPid = $tunnelProcess.Id
+        $connected = $false
+        for ($i = 0; $i -lt 45 -and -not $connected; $i++) {
+            Start-Sleep -Seconds 1
+            $connected = [string](Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue) -match 'Registered tunnel connection'
+            if (-not $connected -and $tunnelProcess.HasExited) { throw "Tunnel không khởi động được. Xem $log" }
+        }
+        if (-not $connected) { Stop-Process -Id $tunnelProcess.Id -ErrorAction SilentlyContinue; throw "Tunnel không kết nối được Cloudflare. Xem $log" }
+        $up = $false
+        for ($i = 0; $i -lt 10 -and -not $up; $i++) {
+            try { $up = (Invoke-WebRequest -UseBasicParsing -Uri "$webTunnelUrl/library" -TimeoutSec 10 -SkipHttpErrorCheck).StatusCode -in 200, 401 } catch { }
+            if (-not $up) { Start-Sleep -Seconds 3 }
+        }
+        if (-not $up) { Write-Warning "Chưa truy cập được $webTunnelUrl (DNS mới có thể cần vài phút). Thử lại sau." }
     } else {
         $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
         $log = Join-Path $work "web-tunnel-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).log"
@@ -498,12 +618,13 @@ if ($SelfHost) {
         $webTunnelPid = $tunnelProcess.Id
     }
     @{ tunnelUrl = $webTunnelUrl; tunnelPid = $webTunnelPid; webPid = $web.Id } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
-    @("Website: $webTunnelUrl/library", 'Không cần mật khẩu (READER_WEB_PUBLIC=true).') | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
+    $login = if ($Domain) { 'Username: reader', "Password: $($credentials.password)" } else { 'Không cần mật khẩu (READER_WEB_PUBLIC=true).' }
+    @("Website: $webTunnelUrl/library") + $login | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
     # Nối thêm vào lịch sử, chỉ khi URL khác dòng cuối (tunnel cũ được tái dùng thì không lặp).
     $historyPath = Join-Path $work 'tunnel-history.txt'
     $lastLine = if (Test-Path -LiteralPath $historyPath) { Get-Content -LiteralPath $historyPath -Tail 1 } else { '' }
     if ($lastLine -notlike "*$webTunnelUrl*") { Add-Content -LiteralPath $historyPath -Value "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $webTunnelUrl/library" -Encoding utf8 }
-    Write-Host "Web (chạy trên máy này, không mật khẩu): $webTunnelUrl/library"
+    Write-Host "Web (chạy trên máy này, $(if ($Domain) { 'đăng nhập theo .reader-deploy\login.txt' } else { 'không mật khẩu' })): $webTunnelUrl/library"
     # Mở trang đọc bằng Edge ở chế độ app (cửa sổ gọn, không thanh địa chỉ/tab).
     $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($edge) { Start-Process -FilePath $edge -ArgumentList "--app=$webTunnelUrl/library" }
