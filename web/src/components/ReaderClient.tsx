@@ -13,7 +13,7 @@ import { weatherMatches, type WeatherMatch } from "../lib/weather-words";
 import { TtsPlayer } from "./TtsPlayer";
 import { readingFonts, readingFontFamily, type ReadingFont } from "../lib/reading-fonts";
 import { useReadingFont } from "../lib/use-reading-font";
-import { matchingPreset, typographyPresets } from "../lib/reading-presets";
+import { matchingPreset, readingTemplates, typographyPresets } from "../lib/reading-presets";
 import { defaultPreferences, readingThemes, themeSwatchStyle, useReadingPreferences, useReaderSession, type FollowFx } from "../lib/reading-preferences";
 import { characterRange, scrollToCharacter, visibleCharacter } from "../lib/reader-position";
 import { useTtsSession } from "../lib/tts-session";
@@ -270,7 +270,8 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
       }, 1500);
     };
     const finishAutomaticScroll = () => {
-      if (Date.now() < autoUntil.current) { autoUntil.current = 0; rememberView(); }
+      // Typography may still be settling after an intermediate scroll finishes.
+      if (useTtsSession.getState().running && Date.now() < autoUntil.current) { autoUntil.current = 0; rememberView(); }
     };
     window.addEventListener("scroll", handleScroll, { passive: true });
     window.addEventListener("scrollend", finishAutomaticScroll);
@@ -293,7 +294,8 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
     let first = true;
     const observer = new ResizeObserver(() => {
       if (first) { first = false; return; }
-      suppressSave(); cancelAnimationFrame(frame); frame = requestAnimationFrame(restoreView);
+      // Keep the anchor through font swaps that change layout after the settings commit.
+      suppressSave(); cancelAnimationFrame(frame); restoreView();
     });
     if (textContainerRef.current) observer.observe(textContainerRef.current);
     if (playerContainerRef.current) observer.observe(playerContainerRef.current);
@@ -385,14 +387,41 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   const remainingMinutes = Math.ceil((chapterText?.slice(viewPosition).trim().split(/\s+/).filter(Boolean).length ?? 0) / 200);
   const activePreset = matchingPreset({ font, fontSize, lineHeight, columnWidth });
   const settings = <div className="reader-settings">
-    <span className="text-muted">Giao diện</span><div className="theme-options" role="group" aria-label="Theme giao diện">{readingThemes.map((option) => <button className="theme-option" aria-pressed={theme === option.id} key={option.id} onClick={() => useReadingPreferences.setState({ theme: option.id })}><span className="theme-swatch" aria-hidden="true" style={themeSwatchStyle(option)} />{option.name}</button>)}</div>
-    <span className="text-muted">Bộ cài đặt nhanh</span><div className="theme-options" role="group" aria-label="Bộ cài đặt nhanh">{typographyPresets.map((preset) => <button className="theme-option" title={preset.hint} aria-pressed={activePreset === preset.id} key={preset.id} onClick={() => useReadingPreferences.setState({ font: preset.font, fontSize: preset.fontSize, lineHeight: preset.lineHeight, columnWidth: preset.columnWidth })}>{preset.name}</button>)}</div>
-    <label>Font chữ <select aria-label="Font chữ" value={font} onChange={(e) => useReadingPreferences.setState({ font: e.target.value as ReadingFont })}>{readingFonts.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
-    <label>Cỡ chữ <span className="size-stepper"><button aria-label="Giảm cỡ chữ" disabled={fontSize <= 16} onClick={() => useReadingPreferences.setState({ fontSize: fontSize - 1 })}><Icon name="minus" /></button><input aria-label="Cỡ chữ" type="range" min="16" max="28" step="1" value={fontSize} onChange={(e) => useReadingPreferences.setState({ fontSize: Number(e.target.value) })} /><button aria-label="Tăng cỡ chữ" disabled={fontSize >= 28} onClick={() => useReadingPreferences.setState({ fontSize: fontSize + 1 })}><Icon name="plus" /></button></span> {fontSize}px</label>
+    <div className="flex w-full flex-wrap items-center gap-2.5">
+      <span id="reader-font-size-label">Cỡ chữ</span>
+      <span className="size-stepper">
+        <button className="min-w-11" aria-label="Giảm cỡ chữ" disabled={fontSize <= 16} onClick={() => useReadingPreferences.setState({ fontSize: fontSize - 1 })}><Icon name="minus" /></button>
+        <input className="w-24" aria-labelledby="reader-font-size-label" type="range" min="16" max="28" step="1" value={fontSize} onChange={(e) => useReadingPreferences.setState({ fontSize: Number(e.target.value) })} />
+        <button className="min-w-11" aria-label="Tăng cỡ chữ" disabled={fontSize >= 28} onClick={() => useReadingPreferences.setState({ fontSize: fontSize + 1 })}><Icon name="plus" /></button>
+      </span>
+      <span>{fontSize}px</span>
+    </div>
     <label>Giãn dòng <input aria-label="Giãn dòng" type="range" min="1.5" max="2.2" step="0.1" value={lineHeight} onChange={(e) => useReadingPreferences.setState({ lineHeight: Number(e.target.value) })} /> {lineHeight}</label>
     <label>Độ rộng dòng <select aria-label="Độ rộng dòng" value={columnWidth} onChange={(e) => useReadingPreferences.setState({ columnWidth: Number(e.target.value) as 60 | 68 | 75 })}>{[60,68,75].map((width) => <option key={width} value={width}>{width} ký tự</option>)}</select></label>
+    <label>Font chữ <select aria-label="Font chữ" value={font} onChange={(e) => useReadingPreferences.setState({ font: e.target.value as ReadingFont })}>{readingFonts.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+    <span className="text-muted">Bộ cài đặt nhanh</span><div className="theme-options" role="group" aria-label="Bộ cài đặt nhanh">{typographyPresets.map((preset) => <button className="theme-option" title={preset.hint} aria-pressed={activePreset === preset.id} key={preset.id} onClick={() => useReadingPreferences.setState({ font: preset.font, fontSize: preset.fontSize, lineHeight: preset.lineHeight, columnWidth: preset.columnWidth })}>{preset.name}</button>)}</div>
     <button className="settings-reset" onClick={() => { const { font, fontSize, lineHeight, columnWidth } = defaultPreferences; useReadingPreferences.setState({ font, fontSize, lineHeight, columnWidth }); }}>Đặt lại cỡ chữ, giãn dòng, độ rộng</button>
-    <p className="subtle" role="status">{syncStatus === "saved" ? "Đã đồng bộ tùy chỉnh" : syncStatus === "offline" ? "Đang dùng cấu hình trên máy · sẽ đồng bộ khi có kết nối" : "Đang đồng bộ tùy chỉnh…"}</p>
+    <details className="player-settings w-full">
+      <summary>Giao diện</summary>
+      <p className="mb-2 text-muted">Mẫu phối sẵn</p>
+      <div className="mb-4 grid w-full gap-2" role="group" aria-label="Mẫu giao diện">
+        {readingTemplates.map((template) => {
+          const values = template.preferences;
+          const selected = theme === values.theme && font === values.font && fontSize === values.fontSize
+            && lineHeight === values.lineHeight && columnWidth === values.columnWidth;
+          const palette = readingThemes.find((option) => option.id === values.theme)!;
+          return <button type="button" className="theme-option w-full text-left" aria-label={template.name} aria-describedby={`reading-template-${template.id}`} aria-pressed={selected} key={template.id} onClick={() => useReadingPreferences.setState(values)}>
+            <span className="h-12 w-14 shrink-0 rounded" aria-hidden="true" style={themeSwatchStyle(palette)} />
+            <span className="grid flex-1 gap-1"><strong>{template.name}</strong><span id={`reading-template-${template.id}`} className="text-sm text-muted">{template.description}</span></span>
+            {selected && <span className="text-xs">Đang dùng</span>}
+          </button>;
+        })}
+      </div>
+      <p className="mb-2 text-muted">Màu nền riêng</p>
+      <div className="theme-options" role="group" aria-label="Theme giao diện">
+        {readingThemes.map((option) => <button className="theme-option" aria-pressed={theme === option.id} key={option.id} onClick={() => useReadingPreferences.setState({ theme: option.id })}><span className="theme-swatch" aria-hidden="true" style={themeSwatchStyle(option)} />{option.name}</button>)}
+      </div>
+    </details>
   </div>;
 
   if (bookQuery.isLoading || chapterQuery.isLoading) return <main className="reading-surface min-h-screen p-8" aria-busy="true"><p className="subtle">Đang mở chương…</p><div className="reader-skeleton mx-auto max-w-2xl" aria-hidden="true">{[1,2,3,4,5].map((line) => <div key={line} />)}</div>{reading && <button className="primary-button" onClick={stopReading}>■ Dừng</button>}</main>;
@@ -403,7 +432,13 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   // Imported text usually repeats the title; keep it in the text so TTS offsets stay intact.
   const titleInText = chapterQuery.data.plainText.startsWith(chapterQuery.data.title.trim());
   return <main className={`min-h-screen reading-surface reader-page ${focus ? "reader-focus" : ""}`}>
-    <header className="site-header sticky top-0 z-20 reader-header"><Link className="wordmark" href={`/library/${bookId}`}>Gác Sách</Link><div className="flex items-center gap-3"><button onClick={(e) => openToc(e.currentTarget)}>Mục lục</button><button aria-label="Tùy chỉnh chữ và không gian" popoverTarget="reader-preferences">Aa</button><button onClick={toggleFocus}>Tập trung</button></div></header>
+    <header className="site-header sticky top-0 z-20 reader-header">
+      <Link className="inline-flex min-h-11 items-center gap-2 whitespace-nowrap text-sm font-semibold text-(--accent) underline-offset-4 hover:underline" href={`/library/${bookId}`}>
+        <Icon name="left" />
+        Về sách
+      </Link>
+      <div className="flex items-center gap-3"><button onClick={(e) => openToc(e.currentTarget)}>Mục lục</button><button aria-label="Tùy chỉnh chữ và không gian" popoverTarget="reader-preferences">Aa</button><button onClick={toggleFocus}>Tập trung</button></div>
+    </header>
     <div className="chapter-progress" role="progressbar" aria-label="Tiến độ chương" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><span style={{ width: `${percent}%` }} /></div>
     <article className="reader-column px-6 py-8 md:px-8" style={{ maxWidth: `calc(${columnWidth}ch + 4rem)`, fontSize, fontFamily: readingFontFamily(font) }}>
       <div className="reader-title"><p className="text-sm text-muted">{bookQuery.data.author}</p><h1 className={titleInText ? "sr-only" : "mt-2 text-3xl font-semibold md:text-4xl"}>{chapterQuery.data.title}</h1></div>
@@ -422,7 +457,21 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
     </article>
     <nav className="mobile-reader-bar" aria-label="Điều khiển đọc"><button onClick={(e) => openToc(e.currentTarget)}>Mục lục</button><button aria-label="Tùy chỉnh chữ và không gian" popoverTarget="reader-preferences">Aa</button><button onClick={toggleFocus}>{focus ? "Thoát tập trung" : "Tập trung"}</button>{reading && <button onClick={stopReading}>Dừng đọc</button>}</nav>
     {focus && <div className="focus-controls"><button onClick={toggleFocus}>Thoát tập trung</button>{reading && <button onClick={stopReading}>Dừng đọc</button>}</div>}
-    <div id="reader-preferences" ref={settingsRef} popover="auto" className="reader-settings-popover" aria-label="Tùy chỉnh chữ và không gian"><div className="drawer-header"><h2>Chữ & không gian</h2><button autoFocus aria-label="Đóng tùy chỉnh" onClick={() => settingsRef.current?.hidePopover()}><Icon name="close" /></button></div>{settings}<AtmosphereControls /><p className="subtle shortcut-hint">Phím tắt: F tập trung · T mục lục · D đổi giao diện · ← → đổi chương</p></div>
+    <div id="reader-preferences" ref={settingsRef} popover="auto" className="reader-settings-popover" aria-label="Tùy chỉnh chữ và không gian" onToggle={(event) => {
+      const sheet = event.currentTarget;
+      if (event.target !== sheet || event.newState !== "open") return;
+      sheet.querySelectorAll<HTMLDetailsElement>("details[open]").forEach((disclosure) => { disclosure.open = false; });
+      sheet.scrollTop = 0;
+    }}>
+      <div className="drawer-header"><h2>Chữ & không gian</h2><button autoFocus aria-label="Đóng tùy chỉnh" onClick={() => settingsRef.current?.hidePopover()}><Icon name="close" /></button></div>
+      {settings}
+      <details className="player-settings">
+        <summary>Âm nền và hiệu ứng chuyển động</summary>
+        <AtmosphereControls />
+      </details>
+      <p className="mt-3 subtle" role="status">{syncStatus === "saved" ? "Đã đồng bộ tùy chỉnh" : syncStatus === "offline" ? "Đang dùng cấu hình trên máy · sẽ đồng bộ khi có kết nối" : "Đang đồng bộ tùy chỉnh…"}</p>
+      <p className="subtle shortcut-hint">Phím tắt: F tập trung · T mục lục · D đổi giao diện · ← → đổi chương</p>
+    </div>
     <dialog ref={dialogRef} className="chapter-drawer" aria-labelledby="toc-title" onClose={() => tocTrigger.current?.focus()}><div className="drawer-header"><h2 id="toc-title">Mục lục & dấu trang</h2><button aria-label="Đóng mục lục" onClick={() => dialogRef.current?.close()}>Đóng</button></div><p className="subtle">{bookQuery.data.title}</p><div className="drawer-switch" role="group" aria-label="Nội dung điều hướng"><button aria-pressed={drawerView === "chapters"} onClick={() => setDrawerView("chapters")}>Chương</button><button aria-pressed={drawerView === "bookmarks"} onClick={() => setDrawerView("bookmarks")}>Dấu trang ({bookmarksQuery.data?.length ?? 0})</button></div>{drawerView === "chapters" ? <><label className="block mt-5">Tìm chương<input className="chapter-search" aria-label="Tìm chương" value={chapterSearch} onChange={(e) => setChapterSearch(e.target.value)} /></label><ol className="chapter-list">{chapters.filter((chapter) => fold(chapter.title).includes(fold(chapterSearch))).map((chapter) => <li key={chapter.id}><button aria-current={chapter.id === chapterId ? "page" : undefined} onClick={() => selectChapter(chapter.id)}><span>{chapter.chapterNumber}. {chapter.title}</span><span className="subtle">{chapter.id === progressQuery.data?.chapterId ? "Đọc tới đây" : chapter.id === chapterId ? "Đang mở" : ""}</span></button></li>)}</ol></> : <div className="bookmark-list">
       {bookmarksQuery.isLoading && <p role="status">Đang tải dấu trang…</p>}
       {bookmarksQuery.isError && <p className="error-message" role="alert">Không tải được dấu trang.</p>}

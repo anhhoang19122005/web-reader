@@ -55,6 +55,9 @@ async (page) => {
   await page.goto("http://localhost:3000/reader/ambient-test/first");
   await page.getByRole("button", { name: "Đọc", exact: true }).waitFor();
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  const ambienceSummary = '.reader-settings-popover summary';
+  const ambienceName = /^Âm nền và hiệu ứng chuyển động$/;
+  await page.locator(ambienceSummary).filter({ hasText: ambienceName }).click();
   const select = page.getByLabel("Loại âm nền");
   assert(JSON.stringify(await select.locator("option").evaluateAll((options) => options.map((option) => option.value))) === JSON.stringify(ids), "All eight sounds must be available");
   for (const id of ids) await select.selectOption(id);
@@ -112,11 +115,13 @@ async (page) => {
   await page.waitForURL("**/second");
   assert(await page.evaluate(() => window.__ambientProbe.contexts.length === 2 && window.__ambientProbe.contexts[1].state === "running"), "Ambience must survive chapters");
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  await page.locator(ambienceSummary).filter({ hasText: ambienceName }).click();
   disconnected = true;
   await select.selectOption("wind");
   await page.waitForFunction(() => JSON.parse(localStorage.getItem("gac-sach-preferences")).state.pending.sound === "wind");
   await page.reload();
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  await page.locator(ambienceSummary).filter({ hasText: ambienceName }).click();
   assert(await select.inputValue() === "wind", "Offline choice must survive reload");
   assert(await page.evaluate(() => window.__ambientProbe.contexts.length === 0), "Reload must stay silent");
   disconnected = false;
@@ -127,6 +132,7 @@ async (page) => {
   await secondPage.route("**/api/**", mockApi);
   await secondPage.goto("http://localhost:3000/reader/ambient-test/first");
   await secondPage.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  await secondPage.locator(ambienceSummary).filter({ hasText: ambienceName }).click();
   await secondPage.getByLabel("Loại âm nền").selectOption("pink");
   await secondPage.waitForFunction(() => !JSON.parse(localStorage.getItem("gac-sach-preferences")).state.pending.sound);
   assert(preferences.sound === "pink", "Second browser page must sync its selection");
@@ -138,6 +144,7 @@ async (page) => {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Mobile controls must not overflow");
   await page.getByRole("button", { name: "Bật âm nền", exact: true }).click();
   await page.getByRole("button", { name: "Đóng tùy chỉnh", exact: true }).click();
+  await page.getByRole("link", { name: "Về sách", exact: true }).click();
   await page.getByRole("link", { name: "Gác Sách", exact: true }).click();
   await page.waitForFunction(() => window.__ambientProbe.contexts.every((context) => context.state === "closed"));
   assert(generated === afterSpeechEvent, "Ambient controls must not add TTS requests");

@@ -14,7 +14,7 @@ async (page) => {
       createBufferSource() { const source = super.createBufferSource(); window.__ambientProbe.sources.push(source); return source; }
     };
   });
-  let delayGeneration = false;
+  let delayGeneration = true;
   let release;
   // ASCII-safe WAV fixture for the CLI sandbox (no Node Buffer available).
   const wav = new Uint8Array(44 + 65536);
@@ -36,8 +36,9 @@ async (page) => {
     if (path.endsWith("/tts/voices")) return json([{ id: "test-voice", provider: "edge", name: "Giọng kiểm thử", language: "vi" }, { id: "vieneu-thien-tam-duc", provider: "vieneu", name: "Thiền Tâm Đức", language: "vi" }]);
     if (path.includes("/tts/chunks/")) return json([{ chunkIndex: 0, text: "Tiếng Việt", startCharacter: 0, endCharacter: 10 }]);
     if (path.endsWith("/tts/generate")) {
-      requests.push(route.request().postDataJSON());
-      if (delayGeneration) await new Promise((resolve) => { release = resolve; });
+      const payload = route.request().postDataJSON();
+      requests.push(payload);
+      if (delayGeneration && payload.chapterId === "third") await new Promise((resolve) => { release = resolve; });
       return json({ audioUrl: "/test.wav", cached: true });
     }
     if (path.endsWith("/test.wav")) return route.fulfill({ contentType: "audio/wav", body: audioBody });
@@ -50,9 +51,12 @@ async (page) => {
   await page.goto("http://localhost:3000/reader/continuous-test/first");
   await page.getByRole("button", { name: "Đọc", exact: true }).waitFor();
   assert(requests.length === 0, "Opening a chapter must not generate audio");
-  assert(await page.locator(".player-settings").evaluate((el) => !el.open), "Settings start collapsed");
+  assert(await page.locator(".reader-dock .player-settings").evaluate((el) => !el.open), "Settings start collapsed");
   assert(await page.evaluate(() => window.__ambientProbe.contexts.length === 0), "Opening Reader must not create audio context");
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  const summaries = page.locator(".reader-settings-popover summary");
+  const ambience = summaries.filter({ hasText: /^Âm nền và hiệu ứng chuyển động$/ });
+  await ambience.click();
   await page.getByRole("button", { name: "Bật âm nền", exact: true }).click();
   await page.waitForFunction(() => window.__ambientProbe.gains[0]?.gain.value > 0.095);
   await page.locator("audio").dispatchEvent("playing");
@@ -62,11 +66,12 @@ async (page) => {
   await page.getByLabel("Loại âm nền").selectOption("rain");
   await page.waitForFunction(() => window.__ambientProbe.sources.length === 2);
   assert(await page.evaluate(() => window.__ambientProbe.contexts.length === 1), "Changing ambience must reuse one audio context");
+  await summaries.filter({ hasText: /^Giao diện$/ }).click();
   await page.getByRole("button", { name: "Tối", exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   await page.getByRole("button", { name: "Giấy", exact: true }).click();
   await page.getByRole("button", { name: "Đóng tùy chỉnh", exact: true }).click();
-  await page.locator(".player-settings summary").click();
+  await page.locator(".reader-dock .player-settings summary").click();
   await page.getByLabel("Tốc độ phát lại", { exact: true }).selectOption("1.25");
   await page.getByLabel("Tốc độ", { exact: true }).fill("1.2");
   await page.getByLabel("Cao độ", { exact: true }).fill("3");
@@ -89,14 +94,14 @@ async (page) => {
   await page.getByRole("button", { name: "Đọc", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector("audio").paused);
   assert(requests.length === beforeReplay, "Replaying cached audio must not generate again");
-  delayGeneration = true;
   await page.locator("audio").dispatchEvent("ended");
   await page.waitForURL("**/third");
   await page.getByRole("button", { name: "Đang tạo…", exact: true }).waitFor();
   await page.getByRole("button", { name: "Dừng", exact: true }).click();
   delayGeneration = false;
+  const generatedResponse = page.waitForResponse((r) => r.url().endsWith("/tts/generate"));
   release();
-  await page.waitForResponse((r) => r.url().endsWith("/tts/generate"));
+  await generatedResponse;
   assert(await page.locator("audio").evaluate((a) => a.paused && !a.getAttribute("src")), "Stopped request must not start audio later");
   await page.getByRole("button", { name: "Đọc", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector("audio").paused);
@@ -109,9 +114,10 @@ async (page) => {
   await page.reload();
   await page.getByRole("button", { name: "Đọc", exact: true }).waitFor();
   assert(await page.locator("audio").evaluate((a) => !a.getAttribute("src")), "Reload must not autoplay");
-  await page.locator(".player-settings summary").click();
+  await page.locator(".reader-dock .player-settings summary").click();
   assert(await page.evaluate(() => window.__ambientProbe.contexts.length === 0), "Reload must keep ambience silent");
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  await ambience.click();
   assert(await page.getByLabel("Loại âm nền").inputValue() === "rain", "Ambient preference must survive reload");
   await page.getByRole("button", { name: "Đóng tùy chỉnh", exact: true }).click();
   await page.getByLabel("Nhà cung cấp giọng đọc").selectOption("vieneu");
@@ -123,9 +129,10 @@ async (page) => {
   assert(last.voiceId === "vieneu-thien-tam-duc" && last.speakingRate === 1 && last.pitch === 0, "VieNeu must use fixed synthesis settings");
   await page.getByRole("button", { name: "Dừng", exact: true }).click();
   await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
+  await ambience.click();
   await page.getByRole("button", { name: "Bật âm nền", exact: true }).click();
   await page.getByRole("button", { name: "Đóng tùy chỉnh", exact: true }).click();
-  await page.getByRole("link", { name: "Gác Sách", exact: true }).click();
+  await page.getByRole("link", { name: "Về sách", exact: true }).click();
   await page.waitForURL("**/library/continuous-test");
   await page.waitForFunction(() => window.__ambientProbe.contexts.every((ctx) => ctx.state === "closed"));
   // Two chunks: foreground navigation must reuse an in-flight prefetch.
@@ -158,8 +165,9 @@ async (page) => {
   await page.waitForFunction(() => !document.querySelector("audio").paused);
   await page.getByRole("button", { name: "Đoạn trước", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector("audio").paused);
-  assert(generated.filter((r) => r.chunkIndex === 0).length === 1, "Previous chunk must use query cache");
-  await page.locator(".player-settings summary").click();
+  assert(generated.filter((r) => r.chapterId === "first" && r.chunkIndex === 0).length === 1, "Previous chunk must use query cache");
+  await page.getByRole("button", { name: "Dừng", exact: true }).click();
+  await page.locator(".reader-dock .player-settings summary").click();
   await page.getByLabel("Nhà cung cấp giọng đọc").selectOption("vieneu");
   await page.getByRole("button", { name: "Đọc", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector("audio").paused);

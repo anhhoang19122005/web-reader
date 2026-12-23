@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readingFonts, isReadingFont, readingFontFamily } from "./src/lib/reading-fonts.ts";
-import { typographyPresets, matchingPreset } from "./src/lib/reading-presets.ts";
+import { readingTemplates, typographyPresets, matchingPreset } from "./src/lib/reading-presets.ts";
 import { readFileSync } from "node:fs";
 
 // Every font is selectable, unique, falls back to a generic family, and accepts only known ids.
@@ -26,6 +26,16 @@ for (const preset of typographyPresets) {
   assert.equal(matchingPreset(preset), preset.id);
 }
 assert.equal(matchingPreset({ font: "sans", fontSize: 20, lineHeight: 1.8, columnWidth: 68 }), null);
+
+for (const template of readingTemplates) {
+  assert.ok(isReadingFont(template.preferences.font), `${template.id}: unknown font`);
+  assert.ok(matchingPreset(template.preferences), `${template.id}: unsupported typography combination`);
+  if (template.preferences.theme === "rungsuong") {
+    for (const file of ["scenery/rungsuong.webp", "scenery/thumbs/rungsuong.webp"]) {
+      assert.ok(readFileSync(new URL(`./public/${file}`, import.meta.url)).length, `${template.id}: missing photo`);
+    }
+  }
+}
 
 // Web fonts live in lib/font-faces/<id>.ts, one module each, so their CSS is only sent once selected.
 // Each must declare the CSS variable the stack uses and load the Vietnamese subset (otherwise diacritics fall back).

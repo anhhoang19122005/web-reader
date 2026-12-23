@@ -83,8 +83,8 @@ async (page) => {
   assert(Math.abs(await charTop()) < 60, "Resize must preserve the visible paragraph");
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Mobile must not overflow");
   assert(writes.length === 0, "Resize must not write progress");
-  await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
-  await page.waitForTimeout(1000);
+  await page.getByRole("button", { name: "Đóng tùy chỉnh", exact: true }).click();
+  await page.locator(".reader-settings-popover").waitFor({ state: "hidden" });
   await page.evaluate(() => {
     window.dispatchEvent(new WheelEvent("wheel", { deltaY: 1000 }));
     const paragraph = [...document.querySelectorAll("[data-start]")].find((node) => node.textContent.startsWith("Đoạn 75."));
@@ -135,6 +135,7 @@ async (page) => {
     await second.waitForFunction(() => JSON.parse(localStorage.getItem("gac-sach-preferences")).state.fontSize === 26);
     await page.getByRole("button", { name: "Tùy chỉnh chữ và không gian", exact: true }).first().click();
     await page.getByLabel("Font chữ", { exact: true }).selectOption("sans");
+    await second.locator(".reader-settings-popover summary").filter({ hasText: /^Giao diện$/ }).click();
     await second.getByRole("button", { name: "Biển", exact: true }).click();
     await page.waitForTimeout(900);
     assert(preferences.font === "sans" && preferences.theme === "ocean", "Independent fields from two devices must both survive");
