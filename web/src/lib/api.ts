@@ -42,7 +42,8 @@ export type ReadingProgress = {
 };
 
 export type TtsVoice = { id: string; provider: string; name: string; language: string; gender: string; style: string };
-export type TtsChunk = { chunkIndex: number; text: string; startCharacter: number; endCharacter: number };
+export type TtsMode = "dialogue-v1";
+export type TtsChunk = { chunkIndex: number; text: string; startCharacter: number; endCharacter: number; role?: "male" | "female"; speaker?: string };
 // The text after the chunk's first `nonSpace` non-whitespace UTF-16 units starts at `ms` of the audio.
 export type TtsMark = { ms: number; nonSpace: number };
 export type TtsGenerateResponse = { audioUrl: string; mimeType: string; durationMs: number; chunkIndex: number; startCharacter: number; endCharacter: number; cached: boolean; marks?: TtsMark[] };
@@ -152,8 +153,8 @@ export const deleteBook = async (bookId: string) => {
 export const restoreBook = (bookId: string) => request<void>(`/books/${bookId}/restore`, { method: "POST" });
 
 export const getTtsVoices = () => request<TtsVoice[]>("/tts/voices");
-export const getTtsChunks = (chapterId: string) => request<TtsChunk[]>(`/tts/chunks/${chapterId}`);
-export const generateTts = (payload: { chapterId: string; chunkIndex: number; voiceId: string; speakingRate: number; pitch: number; volume: number }) => request<TtsGenerateResponse>("/tts/generate", {
+export const getTtsChunks = (chapterId: string, mode?: TtsMode) => request<TtsChunk[]>(`/tts/chunks/${chapterId}${mode ? `?mode=${mode}` : ""}`);
+export const generateTts = (payload: { chapterId: string; chunkIndex: number; voiceId: string; speakingRate: number; pitch: number; volume: number; mode?: TtsMode }) => request<TtsGenerateResponse>("/tts/generate", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(payload),

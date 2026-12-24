@@ -78,8 +78,11 @@ export type ReadingPreferences = {
   theme: ReadingTheme; font: ReadingFont; fontSize: number; lineHeight: number;
   columnWidth: 60 | 68 | 75; motion: boolean; leaves: boolean; moments: boolean; weather: boolean; scene: Scene; follow: Follow; followLead: number; followFx: FollowFx; sound: AmbientSound; ambientVolume: number;
   ttsVoiceId?: string;
+  ttsDialogue?: boolean;
+  ttsMaleVoiceId?: string;
+  ttsFemaleVoiceId?: string;
 };
-export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume", "ttsVoiceId"] as const;
+export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume", "ttsVoiceId", "ttsDialogue", "ttsMaleVoiceId", "ttsFemaleVoiceId"] as const;
 export const defaultPreferences: ReadingPreferences = {
   theme: "sepia", font: "serif", fontSize: 20, lineHeight: 1.8, columnWidth: 68,
   motion: true, leaves: true, moments: true, weather: true, scene: "off", follow: "word", followLead: 0, followFx: "fade", sound: "brown", ambientVolume: 0.1,
@@ -105,6 +108,11 @@ export function validPreferences(saved: unknown): Partial<ReadingPreferences> {
   if (isAmbientSound(value.sound)) result.sound = value.sound;
   if (typeof value.ambientVolume === "number" && Number.isFinite(value.ambientVolume)) result.ambientVolume = Math.max(0, Math.min(0.3, value.ambientVolume));
   if (typeof value.ttsVoiceId === "string" && value.ttsVoiceId.length > 0 && new TextEncoder().encode(value.ttsVoiceId).length <= 256) result.ttsVoiceId = value.ttsVoiceId;
+  if (typeof value.ttsDialogue === "boolean") result.ttsDialogue = value.ttsDialogue;
+  for (const key of ["ttsMaleVoiceId", "ttsFemaleVoiceId"] as const) {
+    const id = value[key];
+    if (typeof id === "string" && new TextEncoder().encode(id).length <= 256) result[key] = id;
+  }
   return result;
 }
 

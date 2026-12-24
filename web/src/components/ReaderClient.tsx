@@ -446,6 +446,7 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
       <TtsPlayer
         key={`${chapterId}-${bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : "default"}`}
         chapterId={chapterId}
+        bookId={bookId}
         nextChapterId={nextChapter?.id}
         initialPosition={progressQuery.isLoading ? undefined : bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : bookmarkTarget !== null && Number.isInteger(Number(bookmarkTarget)) && Number(bookmarkTarget) >= 0 ? Number(bookmarkTarget) : progressQuery.data?.chapterId === chapterId ? progressQuery.data.characterPosition : 0}
         onProgress={handleTtsProgress}

@@ -1,13 +1,14 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { Button } from "./ui/button";
-import { audioUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse } from "../lib/api";
+import { audioUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse, type TtsMode } from "../lib/api";
 import { useTtsSession } from "../lib/tts-session";
 import { followFxOptions, followOptions, useReadingPreferences } from "../lib/reading-preferences";
 import { audioPosition, resumePoint } from "../lib/tts-progress";
+import { setDialogueRole, useDialogueCast } from "../lib/dialogue-cast";
 
 const providerLabels: Record<string, string> = { edge: "Edge-TTS", saydi: "SaydiVoice", mock: "Demo", local: "Local · Offline", vieneu: "VieNeu · Local" };
 const ttsAudioCacheTime = 24 * 60 * 60 * 1000;
@@ -19,10 +20,10 @@ type BufferedAudio = { index: number; settings: string; url: string };
 type PendingAudio = { index: number; settings: string; controller: AbortController };
 
 function ttsAudioKey(payload: TtsPayload, chunkText: string, provider: string) {
-  return ["tts-audio", payload.chapterId, payload.chunkIndex, chunkText, provider, payload.voiceId, payload.speakingRate, payload.pitch, payload.volume] as const;
+  return ["tts-audio", payload.chapterId, payload.mode, payload.chunkIndex, chunkText, provider, payload.voiceId, payload.speakingRate, payload.pitch, payload.volume] as const;
 }
 
-export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgress, onChunkChange, onComplete, onLayoutChange }: { chapterId: string; nextChapterId?: string; initialPosition: number | undefined; onProgress: (position: number) => void; onChunkChange: (chunk: TtsChunk | null, info?: { auto: boolean }) => void; onComplete?: () => void; onLayoutChange?: () => void }) {
+export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, onProgress, onChunkChange, onComplete, onLayoutChange }: { bookId: string; chapterId: string; nextChapterId?: string; initialPosition: number | undefined; onProgress: (position: number) => void; onChunkChange: (chunk: TtsChunk | null, info?: { auto: boolean }) => void; onComplete?: () => void; onLayoutChange?: () => void }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [chunkIndex, setChunkIndex] = useState(-1);
   const pendingSeek = useRef<number | null>(null);
@@ -32,6 +33,11 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   const followLead = useReadingPreferences((state) => state.followLead);
   const followFx = useReadingPreferences((state) => state.followFx);
   const savedVoiceId = useReadingPreferences((state) => state.ttsVoiceId);
+  const mode: TtsMode | undefined = useReadingPreferences((state) => state.ttsDialogue) ? "dialogue-v1" : undefined;
+  const maleVoiceId = useReadingPreferences((state) => state.ttsMaleVoiceId);
+  const femaleVoiceId = useReadingPreferences((state) => state.ttsFemaleVoiceId);
+  const [modePosition, setModePosition] = useState<number>();
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const preferencesReady = useReadingPreferences((state) => state.ready);
   const { speakingRate, pitch, volume, playbackRate, preset, provider, running, speechPlaying, autoplayChapterId } = useTtsSession();
   const setSpeakingRate = (speakingRate: number) => useTtsSession.setState({ speakingRate });
@@ -45,13 +51,19 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   const playVersion = useRef(0);
   const settingsVersion = useRef(0);
   const activeIndex = useRef(-1);
+  const activeChunk = useRef<TtsChunk | null>(null);
   const activeAudioKey = useRef("");
   const bufferedAudio = useRef(new Map<string, BufferedAudio>());
   const pendingAudio = useRef(new Map<string, PendingAudio>());
   const queryClient = useQueryClient();
   const voices = useQuery({ queryKey: ["tts-voices"], queryFn: getTtsVoices, staleTime: 300_000 });
-  const chunks = useQuery({ queryKey: ["tts-chunks", chapterId], queryFn: () => getTtsChunks(chapterId) });
-  const resume = resumePoint(chunks.data ?? [], initialPosition ?? 0);
+  const chunks = useQuery({ queryKey: ["tts-chunks", chapterId, mode], queryFn: () => getTtsChunks(chapterId, mode), enabled: preferencesReady });
+  const cast = useDialogueCast(bookId);
+  const speakers = new Map<string, string>();
+  for (const chunk of chunks.data ?? []) {
+    if (chunk.speaker) speakers.set(chunk.speaker.normalize("NFC").toLowerCase(), chunk.speaker);
+  }
+  const resume = resumePoint(chunks.data ?? [], modePosition ?? initialPosition ?? 0);
   const displayedIndex = chunkIndex < 0 ? resume.index : chunkIndex;
   const liveReading = running && chunkIndex >= 0;
   const audioReady = preferencesReady && !voices.isLoading && !chunks.isLoading && initialPosition !== undefined;
@@ -68,7 +80,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
     if (!audioReady || !audio || !chunks.data) return;
     let lastSaved = 0;
     const report = (force = false) => {
-      const chunk = chunks.data[activeIndex.current];
+      const chunk = activeChunk.current;
       if (!chunk || pendingSeek.current !== null || (!force && Date.now() - lastSaved < 5000)) return;
       const position = audioPosition(chunk, audio.currentTime, Number.isFinite(audio.duration) ? audio.duration : durationSeconds.current);
       if (position === null) return;
@@ -114,9 +126,8 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   const selectedVoice = selectedVoiceInfo?.id ?? "";
   const isVieNeu = selectedVoiceInfo?.provider === "vieneu";
   const isFixedPitchProvider = selectedVoiceInfo?.provider === "saydi" || selectedVoiceInfo?.provider === "local" || isVieNeu;
-  const effectivePitch = isFixedPitchProvider ? 0 : pitch;
   const effectiveRate = isVieNeu ? 1 : speakingRate;
-  const audioSettings = JSON.stringify([chapterId, selectedVoiceInfo?.provider, selectedVoice, effectiveRate, effectivePitch]);
+  const audioSettings = JSON.stringify([chapterId, mode, selectedVoice, maleVoiceId, femaleVoiceId, speakingRate, pitch, cast.raw]);
 
   useEffect(() => {
     const buffered = bufferedAudio.current;
@@ -169,12 +180,47 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
     pendingAudio.current.clear();
   }
 
+  const resetDialoguePlayback = useEffectEvent(() => {
+    const audio = audioRef.current;
+    const chunk = activeChunk.current;
+    if (audio && chunk) {
+      const position = audioPosition(chunk, audio.currentTime, audio.duration) ?? chunk.startCharacter;
+      setModePosition(position);
+      onProgress(position);
+    }
+    stop();
+    activeIndex.current = -1;
+    activeChunk.current = null;
+    loadedAudioKey.current = "";
+    activeAudioKey.current = "";
+    pendingSeek.current = null;
+    audio?.removeAttribute("src");
+    audio?.load();
+    setChunkIndex(-1);
+    setError("");
+  });
+
+  useEffect(() => useReadingPreferences.subscribe((state, previous) => {
+    if (Boolean(state.ttsDialogue) !== Boolean(previous.ttsDialogue)) resetDialoguePlayback();
+  }), []);
+
+  function requestFor(targetChapter: string, chunk: TtsChunk) {
+    const role = (chunk.speaker ? cast.roleFor(chunk.speaker) : undefined) ?? chunk.role;
+    const roleId = role === "male" ? maleVoiceId : role === "female" ? femaleVoiceId : undefined;
+    const voice = allVoices.find((item) => item.id === roleId) ?? selectedVoiceInfo;
+    if (!voice) return null;
+    const fixedPitch = ["saydi", "local", "vieneu"].includes(voice.provider);
+    const payload = {
+      chapterId: targetChapter, chunkIndex: chunk.chunkIndex, voiceId: voice.id, mode,
+      speakingRate: voice.provider === "vieneu" ? 1 : speakingRate, pitch: fixedPitch ? 0 : pitch, volume: 1,
+    };
+    const queryKey = ttsAudioKey(payload, chunk.text, voice.provider);
+    return { chunk, payload, queryKey, audioKey: JSON.stringify(queryKey), settings: audioSettings };
+  }
+
   function chunkRequest(index: number) {
     const chunk = chunks.data?.[index];
-    if (!chunk || !selectedVoiceInfo) return null;
-    const payload = { chapterId, chunkIndex: index, voiceId: selectedVoice, speakingRate: effectiveRate, pitch: effectivePitch, volume: 1 };
-    const queryKey = ttsAudioKey(payload, chunk.text, selectedVoiceInfo.provider);
-    return { chunk, payload, queryKey, audioKey: JSON.stringify(queryKey), settings: audioSettings };
+    return chunk ? requestFor(chapterId, chunk) : null;
   }
 
   function trimAudioBuffer(index: number, settings: string) {
@@ -240,12 +286,12 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   // Same query keys as the next player's own, which then reuses the result or joins the request.
   async function prefetchNextChapter() {
     if (!nextChapterId || !selectedVoiceInfo || !useTtsSession.getState().running) return;
-    const nextChunks = await queryClient.fetchQuery({ queryKey: ["tts-chunks", nextChapterId], queryFn: () => getTtsChunks(nextChapterId), staleTime: 60_000 });
-    if (!nextChunks[0]) return;
-    const payload = { chapterId: nextChapterId, chunkIndex: 0, voiceId: selectedVoice, speakingRate: effectiveRate, pitch: effectivePitch, volume: 1 };
+    const nextChunks = await queryClient.fetchQuery({ queryKey: ["tts-chunks", nextChapterId, mode], queryFn: () => getTtsChunks(nextChapterId, mode), staleTime: 60_000 });
+    const request = nextChunks[0] && requestFor(nextChapterId, nextChunks[0]);
+    if (!request) return;
     await queryClient.prefetchQuery({
-      queryKey: ttsAudioKey(payload, nextChunks[0].text, selectedVoiceInfo.provider),
-      queryFn: () => generateTts(payload),
+      queryKey: request.queryKey,
+      queryFn: () => generateTts(request.payload),
       staleTime: Infinity,
       gcTime: ttsAudioCacheTime,
       retry: false,
@@ -286,6 +332,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       pendingSeek.current = activeIndex.current < 0 && !auto && index === resume.index ? resume.fraction : 0;
       durationSeconds.current = response.durationMs / 1000;
       activeIndex.current = index;
+      activeChunk.current = request.chunk;
       loadedAudioKey.current = request.audioKey;
       activeAudioKey.current = buffered ? request.audioKey : "";
       trimAudioBuffer(index, request.settings);
@@ -355,9 +402,49 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       <Button variant="outline" className="active-player-control" disabled={!running} onClick={stop}><Icon name="stop" /> Dừng</Button>
       <span className="voice-caption">{selectedVoiceInfo?.name}</span>
     </div>
-    <details className="player-settings"><summary onClick={onLayoutChange}>Giọng & tốc độ</summary><div className="settings-body"><div className="settings-grid">
+    <details className="player-settings" open={settingsOpen} onToggle={(event) => setSettingsOpen(event.currentTarget.open)}><summary onClick={onLayoutChange}>Giọng & tốc độ</summary><div className="settings-body"><div className="settings-grid">
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Nhà cung cấp giọng đọc" value={activeProvider} onChange={(event) => changeProvider(event.target.value)}><option value="all">Tất cả nhà cung cấp</option>{providers.map((value) => <option key={value} value={value}>{providerLabels[value] ?? value} ({allVoices.filter((voice) => voice.provider === value).length})</option>)}</select>
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Giọng đọc" value={selectedVoice} onChange={(event) => { invalidateSetting(); useReadingPreferences.setState({ ttsVoiceId: event.target.value }); }}>{providers.map((value) => { const grouped = visibleVoices.filter((voice) => voice.provider === value); return grouped.length ? <optgroup key={value} label={providerLabels[value] ?? value}>{grouped.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}</optgroup> : null; })}</select>
+      <fieldset className="col-span-full grid gap-2 rounded-lg border border-border px-3 pb-3">
+        <legend className="px-1">Phân vai</legend>
+        <label className="flex min-h-10 items-center gap-2">
+          <input type="checkbox" checked={Boolean(mode)} onChange={(event) => {
+            onLayoutChange?.();
+            useReadingPreferences.setState({ ttsDialogue: event.target.checked });
+          }} />
+          Phân vai tự động
+        </label>
+        {mode && ([["ttsMaleVoiceId", "Giọng Nam", maleVoiceId], ["ttsFemaleVoiceId", "Giọng Nữ", femaleVoiceId]] as const).map(([key, label, id]) => (
+          <label key={key} className="grid min-w-0 gap-1">
+            {label}
+            <select className="w-full rounded-lg border border-border px-2 py-2" aria-label={label} value={id ?? ""} onChange={(event) => {
+              invalidateSetting();
+              useReadingPreferences.setState({ [key]: event.target.value });
+            }}>
+              <option value="">Dùng giọng kể</option>
+              {id && !allVoices.some((voice) => voice.id === id) && <option value={id}>Giọng đã lưu hiện không khả dụng</option>}
+              {allVoices.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}
+            </select>
+          </label>
+        ))}
+        {mode && speakers.size > 0 && <details>
+          <summary>Chỉnh vai theo nhân vật</summary>
+          <div className="grid gap-2">
+            {[...speakers].map(([key, speaker]) => <label className="grid gap-1" key={key}>
+              {speaker}
+              <select className="rounded-lg border border-border px-2 py-2" aria-label={speaker} value={cast.roleFor(speaker) ?? ""} onChange={(event) => {
+                invalidateSetting();
+                if (!setDialogueRole(bookId, speaker, event.target.value)) setError("Không lưu được vai nhân vật trên trình duyệt này.");
+              }}>
+                <option value="">Tự động</option>
+                <option value="male">Giọng Nam</option>
+                <option value="female">Giọng Nữ</option>
+                <option value="narrator">Giọng kể</option>
+              </select>
+            </label>)}
+          </div>
+        </details>}
+      </fieldset>
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Preset giọng" value={preset} onChange={(event) => applyPreset(event.target.value)}><option value="narrator">Narrator</option><option value="deep">Deep male</option><option value="soft">Soft female</option><option value="fantasy">Fantasy</option><option value="romance">Romance</option><option value="mystery">Mystery</option><option value="taothao">Tào Tháo</option></select>
       <label className="flex items-center gap-1">Tốc độ <input aria-label="Tốc độ" type="range" min="0.5" max="2" step="0.1" value={effectiveRate} disabled={isVieNeu} title={isVieNeu ? "VieNeu chưa hỗ trợ tốc độ tổng hợp; dùng Tốc độ phát lại" : undefined} onChange={(event) => { invalidateSetting(); setSpeakingRate(Number(event.target.value)); }} /> {effectiveRate}x</label>
       <label className="flex items-center gap-1">Cao độ <input aria-label="Cao độ" type="range" min="-20" max="20" step="1" value={pitch} disabled={isFixedPitchProvider} title={selectedVoiceInfo?.provider === "saydi" ? "SaydiVoice chưa hỗ trợ cao độ" : selectedVoiceInfo?.provider === "local" ? "Giọng local offline chưa hỗ trợ cao độ" : undefined} onChange={(event) => { invalidateSetting(); setPitch(Number(event.target.value)); }} /> {isFixedPitchProvider ? "Không hỗ trợ" : pitch}</label>
@@ -366,7 +453,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Hiệu ứng chữ chạy theo giọng đọc" value={follow} onChange={(event) => { const option = followOptions.find((item) => item.id === event.target.value); if (option) useReadingPreferences.setState({ follow: option.id }); }}>{followOptions.map((option) => <option key={option.id} value={option.id}>Chữ chạy: {option.name}</option>)}</select>
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Hiệu ứng của chữ đang đọc" value={followFx} disabled={follow === "off" || follow === "chunk"} onChange={(event) => { const option = followFxOptions.find((item) => item.id === event.target.value); if (option) useReadingPreferences.setState({ followFx: option.id }); }}>{followFxOptions.map((option) => <option key={option.id} value={option.id}>Hiệu ứng: {option.name}</option>)}</select>
       <label className="flex items-center gap-1">Lệch nhịp chữ <input aria-label="Lệch nhịp chữ chạy" type="range" min="-1" max="1" step="0.1" value={followLead} disabled={follow === "chunk" || follow === "off"} title="Âm: chữ chạy chậm hơn giọng. Dương: chạy trước giọng." onChange={(event) => useReadingPreferences.setState({ followLead: Number(event.target.value) })} /> {followLead > 0 ? "+" : ""}{followLead.toFixed(1)}s</label>
-    </div><button className="settings-close" onClick={(event) => { onLayoutChange?.(); event.currentTarget.closest("details")?.removeAttribute("open"); }}>Đóng cài đặt giọng</button></div></details>
+    </div><button className="settings-close" onClick={() => { onLayoutChange?.(); setSettingsOpen(false); }}>Đóng cài đặt giọng</button></div></details>
     {error && <p className="mt-3 text-sm error-message" role="alert">{error}</p>}
     {voices.data.length === 1 && voices.data[0].provider === "mock" && <p className="player-chunk-status mt-3 text-xs opacity-60">Đang dùng voice demo. Chạy lại reader.ps1 để dùng Edge-TTS miễn phí.</p>}
     <audio ref={audioRef} className="mt-3 w-full" controls onLoadedMetadata={restoreAudioPosition} onCanPlay={restoreAudioPosition} onPlay={(event) => { if (!event.currentTarget.paused) useTtsSession.setState({ running: true }); }} onPlaying={() => { useTtsSession.setState({ speechPlaying: true }); void prefetchNext(activeIndex.current).catch(() => undefined); }} onPause={() => useTtsSession.setState({ speechPlaying: false })} onWaiting={() => useTtsSession.setState({ speechPlaying: false })} onError={() => useTtsSession.setState({ speechPlaying: false })} onEnded={() => { useTtsSession.setState({ speechPlaying: false }); playNext(true); }} onVolumeChange={(event) => setVolume(event.currentTarget.volume)} />

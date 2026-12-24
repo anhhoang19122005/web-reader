@@ -37,6 +37,9 @@ func validatePreferences(values map[string]json.RawMessage) (bson.M, bool) {
 		case "ttsVoiceId":
 			s, ok := value.(string)
 			valid = ok && len(s) > 0 && len(s) <= 256
+		case "ttsMaleVoiceId", "ttsFemaleVoiceId":
+			s, ok := value.(string)
+			valid = ok && len(s) <= 256
 		case "sound":
 			s, ok := value.(string)
 			valid = ok && slices.Contains([]string{"brown", "white", "pink", "fan", "rain", "wind", "waves", "stream"}, s)
@@ -49,7 +52,7 @@ func validatePreferences(values map[string]json.RawMessage) (bson.M, bool) {
 		case "follow":
 			s, ok := value.(string)
 			valid = ok && slices.Contains([]string{"word", "sentence", "chunk", "off"}, s)
-		case "motion", "leaves", "moments", "weather":
+		case "motion", "leaves", "moments", "weather", "ttsDialogue":
 			_, valid = value.(bool)
 		case "fontSize", "lineHeight", "columnWidth", "ambientVolume", "followLead":
 			n, ok := value.(float64)

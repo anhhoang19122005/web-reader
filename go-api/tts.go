@@ -45,6 +45,8 @@ type ttsChunk struct {
 	Text           string `json:"text"`
 	StartCharacter int    `json:"startCharacter"`
 	EndCharacter   int    `json:"endCharacter"`
+	Role           string `json:"role,omitempty"`
+	Speaker        string `json:"speaker,omitempty"`
 }
 
 type ttsResponse struct {
@@ -302,7 +304,7 @@ func (a *App) ttsChunks(w http.ResponseWriter, r *http.Request, requestPath stri
 	if chapterErr != nil {
 		return chapterErr
 	}
-	writeJSON(w, http.StatusOK, chunkText(chapter.PlainText))
+	writeJSON(w, http.StatusOK, chapterTTSChunks(chapter.PlainText, r.URL.Query().Get("mode")))
 	return nil
 }
 
@@ -314,6 +316,7 @@ func (a *App) generateTTS(w http.ResponseWriter, r *http.Request) *apiError {
 		SpeakingRate float64   `json:"speakingRate"`
 		Pitch        float64   `json:"pitch"`
 		Volume       float64   `json:"volume"`
+		Mode         string    `json:"mode"`
 	}
 	if err := decodeJSON(r, &request); err != nil || request.ChapterID == uuid.Nil || request.ChunkIndex < 0 || request.VoiceID == "" || request.SpeakingRate < 0.5 || request.SpeakingRate > 2 || request.Pitch < -20 || request.Pitch > 20 || request.Volume < 0 || request.Volume > 1 {
 		return newAPIError(http.StatusBadRequest, "VALIDATION_ERROR", "Dữ liệu không hợp lệ.")
@@ -322,7 +325,10 @@ func (a *App) generateTTS(w http.ResponseWriter, r *http.Request) *apiError {
 	if chapterErr != nil {
 		return chapterErr
 	}
-	chunks := chunkText(chapter.PlainText)
+	if request.Mode != "" && request.Mode != dialogueTTSMode {
+		return newAPIError(http.StatusBadRequest, "VALIDATION_ERROR", "Chế độ đọc không hợp lệ.")
+	}
+	chunks := chapterTTSChunks(chapter.PlainText, request.Mode)
 	if request.ChunkIndex >= len(chunks) {
 		return newAPIError(http.StatusBadRequest, "TTS_CHUNK_NOT_FOUND", "Không tìm thấy đoạn đọc.")
 	}
@@ -338,6 +344,9 @@ func (a *App) generateTTS(w http.ResponseWriter, r *http.Request) *apiError {
 		effectivePitch, effectiveVolume = 0, 1
 	}
 	textHash := hash(fmt.Sprintf("%s|%s|%.4f|%.4f|%.4f", chunk.Text, request.VoiceID, request.SpeakingRate, effectivePitch, effectiveVolume))
+	if request.Mode == dialogueTTSMode {
+		textHash = hash(fmt.Sprintf("%s|%s|%d|%d", textHash, request.Mode, chunk.StartCharacter, chunk.EndCharacter))
+	}
 	// Share cache lookup, synthesis and persistence, not only provider work.
 	// One disconnected listener must not cancel audio needed by other listeners.
 	// ponytail: one backend instance; use a distributed lock if multiple workers generate TTS.
@@ -648,6 +657,13 @@ func edgeAudio(ctx context.Context, text, voice string, rate, pitch, volume floa
 		return nil, err
 	}
 	return output.Bytes(), nil
+}
+
+func chapterTTSChunks(text, mode string) []ttsChunk {
+	if mode == dialogueTTSMode {
+		return dialogueChunks(text)
+	}
+	return chunkText(text)
 }
 
 func chunkText(text string) []ttsChunk {
