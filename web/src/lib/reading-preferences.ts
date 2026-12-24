@@ -80,7 +80,7 @@ export type ReadingPreferences = {
 };
 export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume"] as const;
 export const defaultPreferences: ReadingPreferences = {
-  theme: "sepia", font: "sans", fontSize: 20, lineHeight: 1.8, columnWidth: 68,
+  theme: "sepia", font: "serif", fontSize: 20, lineHeight: 1.8, columnWidth: 68,
   motion: true, leaves: true, moments: true, weather: true, scene: "off", follow: "word", followLead: 0, followFx: "fade", sound: "brown", ambientVolume: 0.1,
 };
 

@@ -3,6 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { Button } from "./ui/button";
 import { audioUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse } from "../lib/api";
 import { useTtsSession } from "../lib/tts-session";
 import { followFxOptions, followOptions, useReadingPreferences } from "../lib/reading-preferences";
@@ -324,10 +325,21 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   if (voices.isLoading || chunks.isLoading || initialPosition === undefined) return <div className="rounded-xl border border-current/10 p-4 font-sans text-sm opacity-70">Đang tải giọng đọc…</div>;
   if (voices.isError || chunks.isError || !voices.data?.length || !chunks.data?.length) return <div className="rounded-xl border border-current/10 p-4 font-sans text-sm opacity-70">Chưa có giọng đọc khả dụng.</div>;
 
-  return <div className={`tts-player font-sans text-sm ${chunkIndex < 0 && !running ? "player-idle" : ""}`}>
+  return <div className={`tts-player font-sans text-sm ${chunkIndex < 0 && !running ? "player-idle" : ""}`} role="region" aria-label="Trình nghe chương">
     <div className="player-actions">
-      <button className="rounded-full border border-current/20 px-3 py-2 disabled:opacity-50" disabled={displayedIndex === 0} aria-label="Đoạn trước" onClick={playPrevious}><Icon name="left" /></button><button className="primary-button disabled:opacity-50" disabled={isGenerating} aria-label={isGenerating ? undefined : liveReading ? (speechPlaying ? "Tạm dừng" : "Tiếp tục") : "Đọc"} onClick={() => { if (liveReading) { const audio = audioRef.current; if (audio?.paused) audio.play().catch((exception) => { if (!isPlayInterrupted(exception)) setError(exception instanceof Error ? exception.message : "Không thể phát audio."); }); else audio?.pause(); } else void play(displayedIndex); }}>{isGenerating ? "Đang tạo…" : liveReading ? (speechPlaying ? <><Icon name="pause" /> Tạm dừng</> : <><Icon name="play" /> Tiếp tục</>) : <><Icon name="play" /> Đọc</>}</button><button className="rounded-full border border-current/20 px-3 py-2 disabled:opacity-50" disabled={displayedIndex >= chunks.data.length - 1} aria-label="Đoạn sau" onClick={() => playNext()}><Icon name="right" /></button>
-      <button className="rounded-full border border-current/20 px-3 py-2 disabled:opacity-50" disabled={!running} onClick={stop}><Icon name="stop" /> Dừng</button>
+      <Button variant="outline" size="icon" className="active-player-control" disabled={displayedIndex === 0} aria-label="Đoạn trước" onClick={playPrevious}><Icon name="left" /></Button>
+      <Button disabled={isGenerating} onClick={() => {
+        if (!liveReading) { void play(displayedIndex); return; }
+        const audio = audioRef.current;
+        if (audio?.paused) audio.play().catch((exception) => {
+          if (!isPlayInterrupted(exception)) setError(exception instanceof Error ? exception.message : "Không thể phát audio.");
+        });
+        else audio?.pause();
+      }}>
+        {isGenerating ? "Đang tạo…" : liveReading ? (speechPlaying ? <><Icon name="pause" /> Tạm dừng</> : <><Icon name="play" /> Tiếp tục</>) : <><Icon name="play" /> Nghe chương</>}
+      </Button>
+      <Button variant="outline" size="icon" className="active-player-control" disabled={displayedIndex >= chunks.data.length - 1} aria-label="Đoạn sau" onClick={() => playNext()}><Icon name="right" /></Button>
+      <Button variant="outline" className="active-player-control" disabled={!running} onClick={stop}><Icon name="stop" /> Dừng</Button>
       <span className="voice-caption">{selectedVoiceInfo?.name}</span>
     </div>
     <details className="player-settings"><summary onClick={onLayoutChange}>Giọng & tốc độ</summary><div className="settings-body"><div className="settings-grid">
@@ -343,8 +355,8 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       <label className="flex items-center gap-1">Lệch nhịp chữ <input aria-label="Lệch nhịp chữ chạy" type="range" min="-1" max="1" step="0.1" value={followLead} disabled={follow === "chunk" || follow === "off"} title="Âm: chữ chạy chậm hơn giọng. Dương: chạy trước giọng." onChange={(event) => useReadingPreferences.setState({ followLead: Number(event.target.value) })} /> {followLead > 0 ? "+" : ""}{followLead.toFixed(1)}s</label>
     </div><button className="settings-close" onClick={(event) => { onLayoutChange?.(); event.currentTarget.closest("details")?.removeAttribute("open"); }}>Đóng cài đặt giọng</button></div></details>
     {error && <p className="mt-3 text-sm error-message" role="alert">{error}</p>}
-    {voices.data.length === 1 && voices.data[0].provider === "mock" && <p className="mt-3 text-xs opacity-60">Đang dùng voice demo. Chạy lại reader.ps1 để dùng Edge-TTS miễn phí.</p>}
+    {voices.data.length === 1 && voices.data[0].provider === "mock" && <p className="player-chunk-status mt-3 text-xs opacity-60">Đang dùng voice demo. Chạy lại reader.ps1 để dùng Edge-TTS miễn phí.</p>}
     <audio ref={audioRef} className="mt-3 w-full" controls onLoadedMetadata={restoreAudioPosition} onCanPlay={restoreAudioPosition} onPlay={(event) => { if (!event.currentTarget.paused) useTtsSession.setState({ running: true }); }} onPlaying={() => { useTtsSession.setState({ speechPlaying: true }); void prefetchNext(activeIndex.current).catch(() => undefined); }} onPause={() => useTtsSession.setState({ speechPlaying: false })} onWaiting={() => useTtsSession.setState({ speechPlaying: false })} onError={() => useTtsSession.setState({ speechPlaying: false })} onEnded={() => { useTtsSession.setState({ speechPlaying: false }); playNext(true); }} onVolumeChange={(event) => setVolume(event.currentTarget.volume)} />
-    <p className="mt-2 text-muted">Đoạn {displayedIndex + 1}/{chunks.data.length} · Tự đọc chương kế tiếp đến khi bấm Dừng.</p>
+    <p className="player-chunk-status mt-2 text-muted">Đoạn {displayedIndex + 1}/{chunks.data.length} · Tự đọc chương kế tiếp đến khi bấm Dừng.</p>
   </div>;
 }

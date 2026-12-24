@@ -1,20 +1,25 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, ChevronRight, List, Maximize } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createBookmark, deleteBookmark, getBook, getBookmarks, getChapter, getProgress, saveProgress, TtsChunk, type ReadingProgress } from "../lib/api";
 import { Icon } from "./Icon";
-import { AtmosphereControls } from "./ReadingAtmosphere";
 import { CultivationMoments } from "./CultivationMoments";
+import { ReaderPreferencesPanel } from "./ReaderPreferencesPanel";
+import { Button, buttonVariants } from "./ui/button";
+import { Input } from "./ui/input";
+import { Progress } from "./ui/progress";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { momentKind } from "../lib/cultivation-moments";
 import { weatherMatches, type WeatherMatch } from "../lib/weather-words";
 import { TtsPlayer } from "./TtsPlayer";
-import { readingFonts, readingFontFamily, type ReadingFont } from "../lib/reading-fonts";
+import { readingFontFamily } from "../lib/reading-fonts";
 import { useReadingFont } from "../lib/use-reading-font";
-import { matchingPreset, readingTemplates, typographyPresets } from "../lib/reading-presets";
-import { defaultPreferences, readingThemes, themeSwatchStyle, useReadingPreferences, useReaderSession, type FollowFx } from "../lib/reading-preferences";
+import { readingThemes, useReadingPreferences, useReaderSession, type FollowFx } from "../lib/reading-preferences";
 import { characterRange, scrollToCharacter, visibleCharacter } from "../lib/reader-position";
 import { useTtsSession } from "../lib/tts-session";
 import { audioPosition, revealStop } from "../lib/tts-progress";
@@ -110,12 +115,13 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   const router = useRouter();
   const searchParams = useSearchParams();
   const bookmarkTarget = searchParams.get("position");
-  const settingsRef = useRef<HTMLDivElement | null>(null);
+  const [panel, setPanel] = useState<"contents" | "preferences" | null>(null);
+  const panelTrigger = useRef<HTMLElement | null>(null);
   const [drawerView, setDrawerView] = useState<"chapters" | "bookmarks">("chapters");
   const reading = useTtsSession((state) => state.running);
   const { focus } = useReaderSession();
   const preferences = useReadingPreferences();
-  const { theme, font, fontSize, lineHeight, columnWidth, ready, syncStatus } = preferences;
+  const { font, fontSize, lineHeight, columnWidth, ready } = preferences;
   useReadingFont(font);
   const queryClient = useQueryClient();
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -126,8 +132,6 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   const [chapterSearch, setChapterSearch] = useState("");
   const textContainerRef = useRef<HTMLDivElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const tocTrigger = useRef<HTMLElement | null>(null);
   const snoozed = useRef(false);
   const lastFollowedChunk = useRef<number | null>(null);
   const autoUntil = useRef(0);
@@ -155,7 +159,7 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   const previousChapter = chapters[chapterIndex - 1];
   const nextChapter = chapters[chapterIndex + 1];
 
-  const inset = useCallback(() => useReaderSession.getState().focus ? 60 : 84 + (playerContainerRef.current?.offsetHeight ?? 0), []);
+  const inset = useCallback(() => useReaderSession.getState().focus ? 60 : 84, []);
   const suppressSave = useCallback(() => { clearTimeout(saveTimer.current); manualUntil.current = 0; autoUntil.current = Date.now() + 800; }, []);
   const rememberView = useCallback(() => {
     const container = textContainerRef.current;
@@ -165,9 +169,9 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
     anchor.current = { position, gap: rect ? Math.min(0, rect.top - inset()) : 0, atTop: window.scrollY <= 1 };
     if (!useTtsSession.getState().running) setViewPosition(position);
   }, [inset]);
-  // The visible reading band: below the sticky header/player, above the bottom controls.
+  // Keep followed passages between the header and the bottom controls.
   const readingBand = useCallback(() => {
-    const controls = document.querySelector<HTMLElement>(focus ? ".focus-controls" : ".mobile-reader-bar");
+    const controls = focus ? document.querySelector<HTMLElement>(".focus-controls") : playerContainerRef.current;
     const controlsRect = controls?.getBoundingClientRect();
     return { top: inset(), bottom: controlsRect?.height && controlsRect.top > window.innerHeight / 2 ? controlsRect.top - 16 : window.innerHeight - 24 };
   }, [focus, inset]);
@@ -213,7 +217,7 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
 
   const selectChapter = useCallback((nextChapterId: string, auto = false) => {
     suppressSave();
-    dialogRef.current?.close();
+    setPanel(null);
     useTtsSession.setState({ running: auto, autoplayChapterId: auto ? nextChapterId : "" });
     setTtsChunk(null);
     snoozed.current = false;
@@ -293,6 +297,8 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
     });
     let first = true;
     const observer = new ResizeObserver(() => {
+      const player = playerContainerRef.current;
+      player?.closest<HTMLElement>(".reader-page")?.style.setProperty("--reader-dock-height", `${player.offsetHeight}px`);
       if (first) { first = false; return; }
       // Keep the anchor through font swaps that change layout after the settings commit.
       suppressSave(); cancelAnimationFrame(frame); restoreView();
@@ -335,15 +341,15 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
     void queryClient.prefetchQuery({ queryKey: ["chapter", bookId, nextChapter.id], queryFn: () => getChapter(bookId, nextChapter.id), staleTime: Infinity, gcTime: 30 * 60_000 });
   }, [bookId, chapterText, nextChapter, queryClient, ttsChunk, viewPosition]);
 
-  function openToc(trigger?: HTMLElement) {
-    setDrawerView("chapters");
-    tocTrigger.current = trigger ?? document.activeElement as HTMLElement;
-    dialogRef.current?.showModal();
+  function openToc(trigger?: HTMLElement, view: "chapters" | "bookmarks" = "chapters") {
+    setDrawerView(view);
+    panelTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setPanel("contents");
   }
   useEffect(() => { const timer = setTimeout(() => setShowHint(!localStorage.getItem("gac-sach-focus-hint")), 0); return () => clearTimeout(timer); }, []);
   function toggleFocus() { localStorage.setItem("gac-sach-focus-hint", "seen"); setShowHint(false); rememberView(); suppressSave(); useReaderSession.setState({ focus: !useReaderSession.getState().focus }); }
   function jumpBookmark(targetChapter: string, position: number) {
-    dialogRef.current?.close(); stopReading(); suppressSave();
+    setPanel(null); stopReading(); suppressSave();
     setBookmarkResume({ chapterId: targetChapter, position });
     if (targetChapter === chapterId) {
       setTtsChunk(null);
@@ -361,7 +367,7 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.defaultPrevented) return;
-      if (dialogRef.current?.open) return;
+      if (panel) return;
       if (event.target instanceof Element && event.target.closest("input,textarea,select,button,a,summary,audio,[contenteditable]")) return;
       const key = event.key.toLowerCase();
       if (!["f", "t", "d", "escape", "arrowleft", "arrowright"].includes(key)) return;
@@ -385,45 +391,6 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   }
   const percent = chapterText?.length ? Math.min(100, Math.round(viewPosition / chapterText.length * 100)) : 0;
   const remainingMinutes = Math.ceil((chapterText?.slice(viewPosition).trim().split(/\s+/).filter(Boolean).length ?? 0) / 200);
-  const activePreset = matchingPreset({ font, fontSize, lineHeight, columnWidth });
-  const settings = <div className="reader-settings">
-    <div className="flex w-full flex-wrap items-center gap-2.5">
-      <span id="reader-font-size-label">Cỡ chữ</span>
-      <span className="size-stepper">
-        <button className="min-w-11" aria-label="Giảm cỡ chữ" disabled={fontSize <= 16} onClick={() => useReadingPreferences.setState({ fontSize: fontSize - 1 })}><Icon name="minus" /></button>
-        <input className="w-24" aria-labelledby="reader-font-size-label" type="range" min="16" max="28" step="1" value={fontSize} onChange={(e) => useReadingPreferences.setState({ fontSize: Number(e.target.value) })} />
-        <button className="min-w-11" aria-label="Tăng cỡ chữ" disabled={fontSize >= 28} onClick={() => useReadingPreferences.setState({ fontSize: fontSize + 1 })}><Icon name="plus" /></button>
-      </span>
-      <span>{fontSize}px</span>
-    </div>
-    <label>Giãn dòng <input aria-label="Giãn dòng" type="range" min="1.5" max="2.2" step="0.1" value={lineHeight} onChange={(e) => useReadingPreferences.setState({ lineHeight: Number(e.target.value) })} /> {lineHeight}</label>
-    <label>Độ rộng dòng <select aria-label="Độ rộng dòng" value={columnWidth} onChange={(e) => useReadingPreferences.setState({ columnWidth: Number(e.target.value) as 60 | 68 | 75 })}>{[60,68,75].map((width) => <option key={width} value={width}>{width} ký tự</option>)}</select></label>
-    <label>Font chữ <select aria-label="Font chữ" value={font} onChange={(e) => useReadingPreferences.setState({ font: e.target.value as ReadingFont })}>{readingFonts.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
-    <span className="text-muted">Bộ cài đặt nhanh</span><div className="theme-options" role="group" aria-label="Bộ cài đặt nhanh">{typographyPresets.map((preset) => <button className="theme-option" title={preset.hint} aria-pressed={activePreset === preset.id} key={preset.id} onClick={() => useReadingPreferences.setState({ font: preset.font, fontSize: preset.fontSize, lineHeight: preset.lineHeight, columnWidth: preset.columnWidth })}>{preset.name}</button>)}</div>
-    <button className="settings-reset" onClick={() => { const { font, fontSize, lineHeight, columnWidth } = defaultPreferences; useReadingPreferences.setState({ font, fontSize, lineHeight, columnWidth }); }}>Đặt lại cỡ chữ, giãn dòng, độ rộng</button>
-    <details className="player-settings w-full">
-      <summary>Giao diện</summary>
-      <p className="mb-2 text-muted">Mẫu phối sẵn</p>
-      <div className="mb-4 grid w-full gap-2" role="group" aria-label="Mẫu giao diện">
-        {readingTemplates.map((template) => {
-          const values = template.preferences;
-          const selected = theme === values.theme && font === values.font && fontSize === values.fontSize
-            && lineHeight === values.lineHeight && columnWidth === values.columnWidth;
-          const palette = readingThemes.find((option) => option.id === values.theme)!;
-          return <button type="button" className="theme-option w-full text-left" aria-label={template.name} aria-describedby={`reading-template-${template.id}`} aria-pressed={selected} key={template.id} onClick={() => useReadingPreferences.setState(values)}>
-            <span className="h-12 w-14 shrink-0 rounded" aria-hidden="true" style={themeSwatchStyle(palette)} />
-            <span className="grid flex-1 gap-1"><strong>{template.name}</strong><span id={`reading-template-${template.id}`} className="text-sm text-muted">{template.description}</span></span>
-            {selected && <span className="text-xs">Đang dùng</span>}
-          </button>;
-        })}
-      </div>
-      <p className="mb-2 text-muted">Màu nền riêng</p>
-      <div className="theme-options" role="group" aria-label="Theme giao diện">
-        {readingThemes.map((option) => <button className="theme-option" aria-pressed={theme === option.id} key={option.id} onClick={() => useReadingPreferences.setState({ theme: option.id })}><span className="theme-swatch" aria-hidden="true" style={themeSwatchStyle(option)} />{option.name}</button>)}
-      </div>
-    </details>
-  </div>;
-
   if (bookQuery.isLoading || chapterQuery.isLoading) return <main className="reading-surface min-h-screen p-8" aria-busy="true"><p className="subtle">Đang mở chương…</p><div className="reader-skeleton mx-auto max-w-2xl" aria-hidden="true">{[1,2,3,4,5].map((line) => <div key={line} />)}</div>{reading && <button className="primary-button" onClick={stopReading}>■ Dừng</button>}</main>;
   if (bookQuery.isError || chapterQuery.isError || !bookQuery.data || !chapterQuery.data) return <main className="reading-surface grid min-h-screen place-items-center"><div><Link href="/library">Không tìm thấy chương. Về thư viện</Link>{reading && <button className="primary-button ml-3" onClick={stopReading}>■ Dừng</button>}</div></main>;
   const bookmarkPosition = viewPosition;
@@ -433,51 +400,113 @@ export function ReaderClient({ bookId, chapterId }: { bookId: string; chapterId:
   const titleInText = chapterQuery.data.plainText.startsWith(chapterQuery.data.title.trim());
   return <main className={`min-h-screen reading-surface reader-page ${focus ? "reader-focus" : ""}`}>
     <header className="site-header sticky top-0 z-20 reader-header">
-      <Link className="inline-flex min-h-11 items-center gap-2 whitespace-nowrap text-sm font-semibold text-(--accent) underline-offset-4 hover:underline" href={`/library/${bookId}`}>
-        <Icon name="left" />
-        Về sách
+      <Link className={buttonVariants({ variant: "ghost", className: "min-h-11 px-2 sm:px-3" })} href={`/library/${bookId}`}>
+        <ChevronLeft aria-hidden="true" /> Về sách
       </Link>
-      <div className="flex items-center gap-3"><button onClick={(e) => openToc(e.currentTarget)}>Mục lục</button><button aria-label="Tùy chỉnh chữ và không gian" popoverTarget="reader-preferences">Aa</button><button onClick={toggleFocus}>Tập trung</button></div>
+      <nav className="flex items-center gap-1.5 sm:gap-2" aria-label="Điều khiển đọc">
+        <Button variant="outline" aria-haspopup="dialog" aria-expanded={panel === "contents"} onClick={(event) => openToc(event.currentTarget)}>
+          <List aria-hidden="true" /> Mục lục
+        </Button>
+        <Button variant="outline" size="icon" aria-haspopup="dialog" aria-expanded={panel === "preferences"} aria-label="Tùy chỉnh chữ và không gian" onClick={(event) => {
+          panelTrigger.current = event.currentTarget;
+          setPanel("preferences");
+        }}>Aa</Button>
+        <Button variant="outline" size="icon" aria-label="Tập trung" title="Tập trung (F)" onClick={toggleFocus}><Maximize aria-hidden="true" /></Button>
+      </nav>
     </header>
-    <div className="chapter-progress" role="progressbar" aria-label="Tiến độ chương" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><span style={{ width: `${percent}%` }} /></div>
-    <article className="reader-column px-6 py-8 md:px-8" style={{ maxWidth: `calc(${columnWidth}ch + 4rem)`, fontSize, fontFamily: readingFontFamily(font) }}>
-      <div className="reader-title"><p className="text-sm text-muted">{bookQuery.data.author}</p><h1 className={titleInText ? "sr-only" : "mt-2 text-3xl font-semibold md:text-4xl"}>{chapterQuery.data.title}</h1></div>
-      <div ref={playerContainerRef} className="sticky top-16 z-10 mt-5 rounded-xl reader-dock reading-surface"><TtsPlayer onLayoutChange={() => { if (Date.now() > autoUntil.current) rememberView(); suppressSave(); }} key={`${chapterId}-${bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : "default"}`} chapterId={chapterId} nextChapterId={nextChapter?.id} initialPosition={progressQuery.isLoading ? undefined : bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : bookmarkTarget !== null && Number.isInteger(Number(bookmarkTarget)) && Number(bookmarkTarget) >= 0 ? Number(bookmarkTarget) : progressQuery.data?.chapterId === chapterId ? progressQuery.data.characterPosition : 0} onProgress={handleTtsProgress} onChunkChange={handleTtsChunk} onComplete={() => {
-        if (!useTtsSession.getState().running) return;
-        if (nextChapter) selectChapter(nextChapter.id, true);
-        else stopReading();
-      }} /></div>
-      <div className="reader-tools mt-4 flex flex-wrap items-center gap-3 text-sm"><button disabled={bookmarkMutation.isPending} onClick={() => bookmarkMutation.mutate(bookmarkPosition)}><Icon name="bookmark" /> Lưu dấu trang</button><button onClick={(e) => { openToc(e.currentTarget); setDrawerView("bookmarks"); }}>{bookmarksQuery.data?.length ?? 0} dấu trang</button></div>
-      {bookmarkMutation.isError && <p className="error-message" role="alert">Không lưu được dấu trang.</p>}
-      {showHint && <p className="reader-tools subtle mt-3">Dùng nút Tập trung hoặc phím F để ẩn điều khiển. Chạm vào chữ vẫn chọn văn bản bình thường. <button aria-label="Ẩn gợi ý tập trung" onClick={() => { localStorage.setItem("gac-sach-focus-hint", "seen"); setShowHint(false); }}>Đã hiểu</button></p>}
-      <p className="reader-estimate subtle mt-4">{percent}% chương · {bookPercent}% cả sách · Còn khoảng {remainingMinutes} phút đọc</p>
-      <div ref={textContainerRef} data-follow={preferences.follow} className={`reader-text whitespace-pre-line ${titleInText ? "title-in-text mt-2" : "mt-8"}`} style={{ fontFamily: "inherit", lineHeight }}>{chapterParagraphs(chapterQuery.data.plainText, ttsChunk, reveal.end, reveal.from)}</div>
+    <Progress className="reader-chapter-progress" value={percent} aria-label="Tiến độ chương" />
+    <article className="reader-column px-5 py-8 sm:px-8 md:pt-12" style={{ maxWidth: `calc(${columnWidth}ch + 4rem)`, fontSize, fontFamily: readingFontFamily(font) }}>
+      <div className="reader-title text-center">
+        <p className="reader-book-title text-muted">{bookQuery.data.title}</p>
+        <h1 className={titleInText ? "sr-only" : "reader-chapter-title"}>{chapterQuery.data.title}</h1>
+        {chapterIndex >= 0 && <p className="reader-chapter-number subtle">Chương {chapters[chapterIndex].chapterNumber}</p>}
+      </div>
+      <div ref={textContainerRef} data-follow={preferences.follow} className={`reader-text whitespace-pre-line ${titleInText ? "title-in-text mt-3" : "mt-8"}`} style={{ fontFamily: "inherit", lineHeight }}>
+        {chapterParagraphs(chapterQuery.data.plainText, ttsChunk, reveal.end, reveal.from)}
+      </div>
       <CultivationMoments containerRef={textContainerRef} text={chapterQuery.data.plainText} />
-      <footer className="reader-tools mt-14 flex justify-between border-t border-current/10 pb-40 pt-5 text-sm"><button disabled={!previousChapter} onClick={() => previousChapter && selectChapter(previousChapter.id)}>← Chương trước</button><button disabled={!nextChapter} onClick={() => nextChapter && selectChapter(nextChapter.id)}>Chương sau →</button></footer>
+      <footer className="reader-tools reader-footer mt-10 border-t border-border pt-4 font-sans text-sm">
+        <div className="flex items-center justify-between gap-2">
+          <Button variant="outline" disabled={!previousChapter} onClick={() => previousChapter && selectChapter(previousChapter.id)}><ChevronLeft aria-hidden="true" />Chương trước</Button>
+          <Button variant="outline" disabled={!nextChapter} onClick={() => nextChapter && selectChapter(nextChapter.id)}>Chương sau<ChevronRight aria-hidden="true" /></Button>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <Button variant="ghost" disabled={bookmarkMutation.isPending} onClick={() => bookmarkMutation.mutate(bookmarkPosition)}><Icon name="bookmark" /> Lưu dấu trang</Button>
+          <Button variant="ghost" aria-haspopup="dialog" onClick={(event) => openToc(event.currentTarget, "bookmarks")}>{bookmarksQuery.data?.length ?? 0} dấu trang</Button>
+        </div>
+        {bookmarkMutation.isError && <p className="error-message" role="alert">Không lưu được dấu trang.</p>}
+        {showHint && <p className="subtle mt-2">Dùng nút Tập trung hoặc phím F để ẩn điều khiển. <Button variant="ghost" aria-label="Ẩn gợi ý tập trung" onClick={() => {
+          localStorage.setItem("gac-sach-focus-hint", "seen");
+          setShowHint(false);
+        }}>Đã hiểu</Button></p>}
+        <p className="subtle mt-2">{percent}% chương · {bookPercent}% cả sách · Còn khoảng {remainingMinutes} phút đọc</p>
+      </footer>
     </article>
-    <nav className="mobile-reader-bar" aria-label="Điều khiển đọc"><button onClick={(e) => openToc(e.currentTarget)}>Mục lục</button><button aria-label="Tùy chỉnh chữ và không gian" popoverTarget="reader-preferences">Aa</button><button onClick={toggleFocus}>{focus ? "Thoát tập trung" : "Tập trung"}</button>{reading && <button onClick={stopReading}>Dừng đọc</button>}</nav>
-    {focus && <div className="focus-controls"><button onClick={toggleFocus}>Thoát tập trung</button>{reading && <button onClick={stopReading}>Dừng đọc</button>}</div>}
-    <div id="reader-preferences" ref={settingsRef} popover="auto" className="reader-settings-popover" aria-label="Tùy chỉnh chữ và không gian" onToggle={(event) => {
-      const sheet = event.currentTarget;
-      if (event.target !== sheet || event.newState !== "open") return;
-      sheet.querySelectorAll<HTMLDetailsElement>("details[open]").forEach((disclosure) => { disclosure.open = false; });
-      sheet.scrollTop = 0;
-    }}>
-      <div className="drawer-header"><h2>Chữ & không gian</h2><button autoFocus aria-label="Đóng tùy chỉnh" onClick={() => settingsRef.current?.hidePopover()}><Icon name="close" /></button></div>
-      {settings}
-      <details className="player-settings">
-        <summary>Âm nền và hiệu ứng chuyển động</summary>
-        <AtmosphereControls />
-      </details>
-      <p className="mt-3 subtle" role="status">{syncStatus === "saved" ? "Đã đồng bộ tùy chỉnh" : syncStatus === "offline" ? "Đang dùng cấu hình trên máy · sẽ đồng bộ khi có kết nối" : "Đang đồng bộ tùy chỉnh…"}</p>
-      <p className="subtle shortcut-hint">Phím tắt: F tập trung · T mục lục · D đổi giao diện · ← → đổi chương</p>
+    <div ref={playerContainerRef} className="reader-dock reader-audio-dock">
+      <TtsPlayer
+        key={`${chapterId}-${bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : "default"}`}
+        chapterId={chapterId}
+        nextChapterId={nextChapter?.id}
+        initialPosition={progressQuery.isLoading ? undefined : bookmarkResume?.chapterId === chapterId ? bookmarkResume.position : bookmarkTarget !== null && Number.isInteger(Number(bookmarkTarget)) && Number(bookmarkTarget) >= 0 ? Number(bookmarkTarget) : progressQuery.data?.chapterId === chapterId ? progressQuery.data.characterPosition : 0}
+        onProgress={handleTtsProgress}
+        onChunkChange={handleTtsChunk}
+        onLayoutChange={() => { if (Date.now() > autoUntil.current) rememberView(); suppressSave(); }}
+        onComplete={() => {
+          if (!useTtsSession.getState().running) return;
+          if (nextChapter) selectChapter(nextChapter.id, true);
+          else stopReading();
+        }}
+      />
     </div>
-    <dialog ref={dialogRef} className="chapter-drawer" aria-labelledby="toc-title" onClose={() => tocTrigger.current?.focus()}><div className="drawer-header"><h2 id="toc-title">Mục lục & dấu trang</h2><button aria-label="Đóng mục lục" onClick={() => dialogRef.current?.close()}>Đóng</button></div><p className="subtle">{bookQuery.data.title}</p><div className="drawer-switch" role="group" aria-label="Nội dung điều hướng"><button aria-pressed={drawerView === "chapters"} onClick={() => setDrawerView("chapters")}>Chương</button><button aria-pressed={drawerView === "bookmarks"} onClick={() => setDrawerView("bookmarks")}>Dấu trang ({bookmarksQuery.data?.length ?? 0})</button></div>{drawerView === "chapters" ? <><label className="block mt-5">Tìm chương<input className="chapter-search" aria-label="Tìm chương" value={chapterSearch} onChange={(e) => setChapterSearch(e.target.value)} /></label><ol className="chapter-list">{chapters.filter((chapter) => fold(chapter.title).includes(fold(chapterSearch))).map((chapter) => <li key={chapter.id}><button aria-current={chapter.id === chapterId ? "page" : undefined} onClick={() => selectChapter(chapter.id)}><span>{chapter.chapterNumber}. {chapter.title}</span><span className="subtle">{chapter.id === progressQuery.data?.chapterId ? "Đọc tới đây" : chapter.id === chapterId ? "Đang mở" : ""}</span></button></li>)}</ol></> : <div className="bookmark-list">
-      {bookmarksQuery.isLoading && <p role="status">Đang tải dấu trang…</p>}
-      {bookmarksQuery.isError && <p className="error-message" role="alert">Không tải được dấu trang.</p>}
-      {bookmarksQuery.data?.length === 0 && <p className="subtle">Lưu dấu trang để trở lại đoạn yêu thích.</p>}
-      {bookmarksQuery.data?.map((bookmark) => <div key={bookmark.id}><button className="bookmark-jump" onClick={() => jumpBookmark(bookmark.chapterId, bookmark.characterPosition)}><strong>{bookmark.chapterTitle || chapters.find((chapter) => chapter.id === bookmark.chapterId)?.title || "Chương đã lưu"}</strong><span>{bookmark.excerpt || (bookmark.chapterId === chapterId ? chapterText?.slice(Math.max(0, bookmark.characterPosition-20), bookmark.characterPosition+40).trim() : "Mở đoạn đã đánh dấu")}</span>{bookmark.note && <small>{bookmark.note}</small>}</button><button aria-label={`Xóa dấu trang ${bookmark.chapterTitle || bookmark.id}`} disabled={removeBookmark.isPending} onClick={() => removeBookmark.mutate(bookmark.id)}>Xóa</button></div>)}
-      {removeBookmark.isError && <p className="error-message" role="alert">Không xóa được dấu trang.</p>}
-    </div>}</dialog>
+    {focus && <div className="focus-controls">
+      <Button variant="ghost" onClick={toggleFocus}>Thoát tập trung</Button>
+      {reading && <Button variant="ghost" onClick={stopReading}>Dừng đọc</Button>}
+    </div>}
+    <ReaderPreferencesPanel open={panel === "preferences"} onOpenChange={(open) => { if (!open) setPanel(null); }} trigger={panelTrigger} />
+    <Sheet open={panel === "contents"} onOpenChange={(open) => { if (!open) setPanel(null); }}>
+      <SheetContent className="reader-panel w-full max-w-[28rem] sm:max-w-[28rem]" finalFocus={panelTrigger}>
+        <SheetHeader className="px-5 pt-5 pb-0 pr-14">
+          <SheetTitle className="book-title font-semibold">Mục lục &amp; dấu trang</SheetTitle>
+          <SheetDescription>{bookQuery.data.title}</SheetDescription>
+        </SheetHeader>
+        <div className="reader-panel-scroll">
+          <Tabs value={drawerView} onValueChange={(view) => setDrawerView(view === "bookmarks" ? "bookmarks" : "chapters")}>
+            <TabsList className="h-11 w-full" aria-label="Nội dung điều hướng">
+              <TabsTrigger value="chapters">Chương</TabsTrigger>
+              <TabsTrigger value="bookmarks">Dấu trang ({bookmarksQuery.data?.length ?? 0})</TabsTrigger>
+            </TabsList>
+            <TabsContent value="chapters" className="pt-4">
+              <Input type="search" className="h-11" placeholder="Tìm chương" aria-label="Tìm chương" value={chapterSearch} onChange={(event) => setChapterSearch(event.target.value)} />
+              <ol className="mt-3 divide-y divide-border">
+                {chapters.filter((chapter) => fold(chapter.title).includes(fold(chapterSearch))).map((chapter) => (
+                  <li key={chapter.id}>
+                    <Button variant="ghost" className="h-auto min-h-11 w-full justify-between gap-3 py-2 text-left whitespace-normal aria-[current=page]:bg-accent aria-[current=page]:text-primary" aria-current={chapter.id === chapterId ? "page" : undefined} onClick={() => selectChapter(chapter.id)}>
+                      <span>{chapter.chapterNumber}. {chapter.title}</span>
+                      <span className="subtle shrink-0">{chapter.id === progressQuery.data?.chapterId ? "Đọc tới đây" : chapter.id === chapterId ? "Đang mở" : ""}</span>
+                    </Button>
+                  </li>
+                ))}
+              </ol>
+            </TabsContent>
+            <TabsContent value="bookmarks" className="bookmark-list pt-4">
+              <Button variant="outline" className="min-h-11" disabled={bookmarkMutation.isPending} onClick={() => bookmarkMutation.mutate(bookmarkPosition)}>Lưu vị trí đang đọc</Button>
+              {bookmarkMutation.isError && <p className="error-message" role="alert">Không lưu được dấu trang.</p>}
+              {bookmarksQuery.isLoading && <p className="subtle mt-3" role="status">Đang tải dấu trang…</p>}
+              {bookmarksQuery.isError && <p className="error-message" role="alert">Không tải được dấu trang.</p>}
+              {bookmarksQuery.data?.length === 0 && <p className="subtle mt-3">Chưa có dấu trang.</p>}
+              {bookmarksQuery.data?.map((bookmark) => <div key={bookmark.id}>
+                <button className="bookmark-jump" onClick={() => jumpBookmark(bookmark.chapterId, bookmark.characterPosition)}>
+                  <strong>{bookmark.chapterTitle || chapters.find((chapter) => chapter.id === bookmark.chapterId)?.title || "Chương đã lưu"}</strong>
+                  <span>{bookmark.excerpt || (bookmark.chapterId === chapterId ? chapterText?.slice(Math.max(0, bookmark.characterPosition - 20), bookmark.characterPosition + 40).trim() : "Mở đoạn đã đánh dấu")}</span>
+                  {bookmark.note && <small>{bookmark.note}</small>}
+                </button>
+                <Button variant="ghost" className="min-h-11" aria-label={`Xóa dấu trang ${bookmark.chapterTitle || bookmark.id}`} disabled={removeBookmark.isPending} onClick={() => removeBookmark.mutate(bookmark.id)}>Xóa</Button>
+              </div>)}
+              {removeBookmark.isError && <p className="error-message" role="alert">Không xóa được dấu trang.</p>}
+            </TabsContent>
+          </Tabs>
+        </div>
+      </SheetContent>
+    </Sheet>
   </main>;
 }
