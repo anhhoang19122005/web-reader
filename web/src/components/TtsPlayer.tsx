@@ -31,8 +31,9 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   const follow = useReadingPreferences((state) => state.follow);
   const followLead = useReadingPreferences((state) => state.followLead);
   const followFx = useReadingPreferences((state) => state.followFx);
-  const { voiceId, speakingRate, pitch, volume, playbackRate, preset, provider, running, speechPlaying, autoplayChapterId } = useTtsSession();
-  const setVoiceId = (voiceId: string) => useTtsSession.setState({ voiceId });
+  const savedVoiceId = useReadingPreferences((state) => state.ttsVoiceId);
+  const preferencesReady = useReadingPreferences((state) => state.ready);
+  const { speakingRate, pitch, volume, playbackRate, preset, provider, running, speechPlaying, autoplayChapterId } = useTtsSession();
   const setSpeakingRate = (speakingRate: number) => useTtsSession.setState({ speakingRate });
   const setPitch = (pitch: number) => useTtsSession.setState({ pitch });
   const setVolume = (volume: number) => useTtsSession.setState({ volume });
@@ -53,7 +54,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   const resume = resumePoint(chunks.data ?? [], initialPosition ?? 0);
   const displayedIndex = chunkIndex < 0 ? resume.index : chunkIndex;
   const liveReading = running && chunkIndex >= 0;
-  const audioReady = !voices.isLoading && !chunks.isLoading && initialPosition !== undefined;
+  const audioReady = preferencesReady && !voices.isLoading && !chunks.isLoading && initialPosition !== undefined;
 
   useEffect(() => {
     if (!running) {
@@ -104,9 +105,13 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   }
   const allVoices = voices.data ?? [];
   const providers = Array.from(new Set(allVoices.map((voice) => voice.provider)));
-  const visibleVoices = provider === "all" ? allVoices : allVoices.filter((voice) => voice.provider === provider);
-  const selectedVoice = visibleVoices.some((voice) => voice.id === voiceId) ? voiceId : visibleVoices.find((voice) => voice.provider === "local")?.id || visibleVoices.find((voice) => voice.provider === "edge")?.id || visibleVoices[0]?.id || "";
-  const selectedVoiceInfo = visibleVoices.find((voice) => voice.id === selectedVoice);
+  const activeProvider = providers.includes(provider) ? provider : "all";
+  const visibleVoices = activeProvider === "all" ? allVoices : allVoices.filter((voice) => voice.provider === activeProvider);
+  const selectedVoiceInfo = visibleVoices.find((voice) => voice.id === savedVoiceId)
+    ?? visibleVoices.find((voice) => voice.provider === "local")
+    ?? visibleVoices.find((voice) => voice.provider === "edge")
+    ?? visibleVoices[0];
+  const selectedVoice = selectedVoiceInfo?.id ?? "";
   const isVieNeu = selectedVoiceInfo?.provider === "vieneu";
   const isFixedPitchProvider = selectedVoiceInfo?.provider === "saydi" || selectedVoiceInfo?.provider === "local" || isVieNeu;
   const effectivePitch = isFixedPitchProvider ? 0 : pitch;
@@ -138,16 +143,16 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       useTtsSession.setState({ running: false, speechPlaying: false, autoplayChapterId: "" });
       return;
     }
-    if (!selectedVoice || !chunks.data?.length || initialPosition === undefined) return;
+    if (!audioReady || !selectedVoice || !chunks.data?.length) return;
     const timer = setTimeout(() => {
       if (useTtsSession.getState().autoplayChapterId !== chapterId) return;
       useTtsSession.setState({ autoplayChapterId: "" });
       void play(0, true);
     }, 0);
     return () => clearTimeout(timer);
-    // Playback starts once, after both queries resolve; settings come from the session.
+    // Playback starts once, after both queries and local preferences are ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, autoplayChapterId, running, selectedVoice, chunks.data, voices.isError, chunks.isError, initialPosition]);
+  }, [chapterId, autoplayChapterId, running, selectedVoice, chunks.data, voices.isError, chunks.isError, audioReady]);
 
   function stop() {
     invalidateSetting();
@@ -259,7 +264,7 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
   async function play(index: number, auto = false) {
     const request = chunkRequest(index);
     if (!request) return;
-    useTtsSession.setState({ running: true, voiceId: selectedVoice });
+    useTtsSession.setState({ running: true });
     if (loadedAudioKey.current === request.audioKey && audioRef.current?.src) {
       try { await audioRef.current.play(); } catch (exception) { if (!isPlayInterrupted(exception)) setError(exception instanceof Error ? exception.message : "Không thể phát audio."); }
       return;
@@ -322,7 +327,15 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
     setPitch(nextPitch);
   }
 
-  if (voices.isLoading || chunks.isLoading || initialPosition === undefined) return <div className="rounded-xl border border-current/10 p-4 font-sans text-sm opacity-70">Đang tải giọng đọc…</div>;
+  function changeProvider(nextProvider: string) {
+    invalidateSetting();
+    setProvider(nextProvider);
+    if (nextProvider === "all" || allVoices.some((voice) => voice.provider === nextProvider && voice.id === savedVoiceId)) return;
+    const voice = allVoices.find((voice) => voice.provider === nextProvider);
+    if (voice) useReadingPreferences.setState({ ttsVoiceId: voice.id });
+  }
+
+  if (!audioReady) return <div className="rounded-xl border border-current/10 p-4 font-sans text-sm opacity-70">Đang tải giọng đọc…</div>;
   if (voices.isError || chunks.isError || !voices.data?.length || !chunks.data?.length) return <div className="rounded-xl border border-current/10 p-4 font-sans text-sm opacity-70">Chưa có giọng đọc khả dụng.</div>;
 
   return <div className={`tts-player font-sans text-sm ${chunkIndex < 0 && !running ? "player-idle" : ""}`} role="region" aria-label="Trình nghe chương">
@@ -343,8 +356,8 @@ export function TtsPlayer({ chapterId, nextChapterId, initialPosition, onProgres
       <span className="voice-caption">{selectedVoiceInfo?.name}</span>
     </div>
     <details className="player-settings"><summary onClick={onLayoutChange}>Giọng & tốc độ</summary><div className="settings-body"><div className="settings-grid">
-      <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Nhà cung cấp giọng đọc" value={provider} onChange={(event) => { invalidateSetting(); setProvider(event.target.value); setVoiceId(""); }}><option value="all">Tất cả nhà cung cấp</option>{providers.map((value) => <option key={value} value={value}>{providerLabels[value] ?? value} ({allVoices.filter((voice) => voice.provider === value).length})</option>)}</select>
-      <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Giọng đọc" value={selectedVoice} onChange={(event) => { invalidateSetting(); setVoiceId(event.target.value); }}>{providers.map((value) => { const grouped = visibleVoices.filter((voice) => voice.provider === value); return grouped.length ? <optgroup key={value} label={providerLabels[value] ?? value}>{grouped.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}</optgroup> : null; })}</select>
+      <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Nhà cung cấp giọng đọc" value={activeProvider} onChange={(event) => changeProvider(event.target.value)}><option value="all">Tất cả nhà cung cấp</option>{providers.map((value) => <option key={value} value={value}>{providerLabels[value] ?? value} ({allVoices.filter((voice) => voice.provider === value).length})</option>)}</select>
+      <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Giọng đọc" value={selectedVoice} onChange={(event) => { invalidateSetting(); useReadingPreferences.setState({ ttsVoiceId: event.target.value }); }}>{providers.map((value) => { const grouped = visibleVoices.filter((voice) => voice.provider === value); return grouped.length ? <optgroup key={value} label={providerLabels[value] ?? value}>{grouped.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}</optgroup> : null; })}</select>
       <select className="rounded-lg border border-current/20 bg-transparent px-2 py-2" aria-label="Preset giọng" value={preset} onChange={(event) => applyPreset(event.target.value)}><option value="narrator">Narrator</option><option value="deep">Deep male</option><option value="soft">Soft female</option><option value="fantasy">Fantasy</option><option value="romance">Romance</option><option value="mystery">Mystery</option><option value="taothao">Tào Tháo</option></select>
       <label className="flex items-center gap-1">Tốc độ <input aria-label="Tốc độ" type="range" min="0.5" max="2" step="0.1" value={effectiveRate} disabled={isVieNeu} title={isVieNeu ? "VieNeu chưa hỗ trợ tốc độ tổng hợp; dùng Tốc độ phát lại" : undefined} onChange={(event) => { invalidateSetting(); setSpeakingRate(Number(event.target.value)); }} /> {effectiveRate}x</label>
       <label className="flex items-center gap-1">Cao độ <input aria-label="Cao độ" type="range" min="-20" max="20" step="1" value={pitch} disabled={isFixedPitchProvider} title={selectedVoiceInfo?.provider === "saydi" ? "SaydiVoice chưa hỗ trợ cao độ" : selectedVoiceInfo?.provider === "local" ? "Giọng local offline chưa hỗ trợ cao độ" : undefined} onChange={(event) => { invalidateSetting(); setPitch(Number(event.target.value)); }} /> {isFixedPitchProvider ? "Không hỗ trợ" : pitch}</label>

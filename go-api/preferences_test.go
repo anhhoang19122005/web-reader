@@ -20,6 +20,9 @@ func TestValidatePreferences(t *testing.T) {
 	}{
 		{`{"theme":"sakura","font":"serif","fontSize":24,"lineHeight":1.8,"columnWidth":68,"motion":false,"leaves":false,"moments":false,"weather":false,"scene":"huyenhuyen","sound":"rain","ambientVolume":0.2}`, true},
 		{`{"fontSize":16}`, true}, {`{"fontSize":28}`, true}, {`{"lineHeight":2.2}`, true},
+		{`{"ttsVoiceId":"vi-VN-NamMinhNeural"}`, true},
+		{`{"ttsVoiceId":""}`, false}, {`{"ttsVoiceId":null}`, false}, {`{"ttsVoiceId":42}`, false},
+		{`{"ttsVoiceId":"` + strings.Repeat("a", 257) + `"}`, false},
 		{`{"sound":"brown"}`, true}, {`{"sound":"white"}`, true}, {`{"sound":"pink"}`, true},
 		{`{"sound":"fan"}`, true}, {`{"sound":"rain"}`, true}, {`{"sound":"wind"}`, true},
 		{`{"sound":"waves"}`, true}, {`{"sound":"stream"}`, true},

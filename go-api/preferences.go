@@ -34,6 +34,9 @@ func validatePreferences(values map[string]json.RawMessage) (bson.M, bool) {
 		case "font":
 			s, ok := value.(string)
 			valid = ok && slices.Contains([]string{"sans", "serif", "literata", "merriweather", "lora", "noto-serif", "crimson-pro", "be-vietnam-pro"}, s)
+		case "ttsVoiceId":
+			s, ok := value.(string)
+			valid = ok && len(s) > 0 && len(s) <= 256
 		case "sound":
 			s, ok := value.(string)
 			valid = ok && slices.Contains([]string{"brown", "white", "pink", "fan", "rain", "wind", "waves", "stream"}, s)

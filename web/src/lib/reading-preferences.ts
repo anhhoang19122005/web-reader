@@ -77,8 +77,9 @@ export type FollowFx = typeof followFxOptions[number]["id"];
 export type ReadingPreferences = {
   theme: ReadingTheme; font: ReadingFont; fontSize: number; lineHeight: number;
   columnWidth: 60 | 68 | 75; motion: boolean; leaves: boolean; moments: boolean; weather: boolean; scene: Scene; follow: Follow; followLead: number; followFx: FollowFx; sound: AmbientSound; ambientVolume: number;
+  ttsVoiceId?: string;
 };
-export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume"] as const;
+export const preferenceKeys = ["theme", "font", "fontSize", "lineHeight", "columnWidth", "motion", "leaves", "moments", "weather", "scene", "follow", "followLead", "followFx", "sound", "ambientVolume", "ttsVoiceId"] as const;
 export const defaultPreferences: ReadingPreferences = {
   theme: "sepia", font: "serif", fontSize: 20, lineHeight: 1.8, columnWidth: 68,
   motion: true, leaves: true, moments: true, weather: true, scene: "off", follow: "word", followLead: 0, followFx: "fade", sound: "brown", ambientVolume: 0.1,
@@ -103,6 +104,7 @@ export function validPreferences(saved: unknown): Partial<ReadingPreferences> {
   if (typeof value.followLead === "number" && value.followLead >= -1 && value.followLead <= 1 && Math.abs(value.followLead * 10 - Math.round(value.followLead * 10)) < 1e-8) result.followLead = value.followLead;
   if (isAmbientSound(value.sound)) result.sound = value.sound;
   if (typeof value.ambientVolume === "number" && Number.isFinite(value.ambientVolume)) result.ambientVolume = Math.max(0, Math.min(0.3, value.ambientVolume));
+  if (typeof value.ttsVoiceId === "string" && value.ttsVoiceId.length > 0 && new TextEncoder().encode(value.ttsVoiceId).length <= 256) result.ttsVoiceId = value.ttsVoiceId;
   return result;
 }
 
