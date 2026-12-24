@@ -59,17 +59,45 @@ if ($PSVersionTable.PSVersion -lt [version]'7.4') {
 $root = $PSScriptRoot
 $work = Join-Path $root '.reader-deploy'
 
-# Thanh tiến trình tổng: mỗi bước lớn in một dòng [n/N] và cập nhật Write-Progress.
-# Tổng bước ước lượng theo chế độ; các bước dài (winget, tải file, npm, uv) tự hiện tiến trình riêng.
+# Mỗi dòng ghi lại tiến độ theo số bước đã xong để đọc được cùng log của winget, npm và uv.
 $script:step = 0
-$script:stepTotal = if ($Publish) { 7 } elseif ($SelfHost) { 8 } elseif ($Tunnel) { 6 } else { 5 }
-function Write-Step([string]$Text) {
-    $script:step++
-    $percent = [Math]::Min(99, [int](100 * ($script:step - 1) / $script:stepTotal))
-    Write-Progress -Activity 'Novel Reader' -Status "[$($script:step)/$($script:stepTotal)] $Text" -PercentComplete $percent
-    Write-Host "[$($script:step)/$($script:stepTotal)] $Text"
+$script:stepTotal = if ($SelfHost) { 8 } elseif ($Publish) { 7 } elseif ($Tunnel) { 6 } else { 5 }
+$script:stepTimer = [Diagnostics.Stopwatch]::new()
+
+function Write-StepBar([string]$Text, [switch]$Completed) {
+    $done = if ($Completed) { $script:step } else { $script:step - 1 }
+    $fraction = $done / $script:stepTotal
+    $percent = [int][Math]::Floor(100 * $fraction)
+    $width = 16
+    $filled = [int][Math]::Floor($width * $fraction)
+    $empty = $width - $filled
+    $status = if ($Completed) { 'Xong' } else { 'Bước' }
+    $counter = '{0} {1:00}/{2:00}' -f $status, $script:step, $script:stepTotal
+    $bar = ('#' * $filled) + ('-' * $empty)
+
+    if ($Host.UI.SupportsVirtualTerminal -and -not [Console]::IsOutputRedirected -and
+        -not (Test-Path Env:NO_COLOR) -and $PSStyle.OutputRendering -ne 'PlainText') {
+        $accent = $PSStyle.Foreground.BrightGreen
+        $muted = $PSStyle.Foreground.BrightBlack
+        $reset = $PSStyle.Reset
+        $bar = $accent + ('█' * $filled) + $muted + ('░' * $empty) + $reset
+        $counter = $accent + $counter + $reset
+    }
+
+    Write-Host ('  {0}  [{1}]  {2,3}%  {3}' -f $counter, $bar, $percent, $Text)
 }
-function Stop-Step { Write-Progress -Activity 'Novel Reader' -Completed }
+
+function Write-Step([string]$Text) {
+    if ($script:step -eq 0) { $script:stepTimer.Start() }
+    $script:step++
+    Write-StepBar $Text
+}
+
+function Stop-Step {
+    $script:stepTimer.Stop()
+    $elapsed = $script:stepTimer.Elapsed.ToString('hh\:mm\:ss')
+    Write-StepBar "Hoàn tất trong $elapsed" -Completed
+}
 
 # Chỉ dọn binary/log cũ sau khi API và tunnel mới đã chạy; không bao giờ đụng process ngoài thư mục này.
 function Invoke-DeployCleanup([string]$Directory, [switch]$Retire, [int]$OldPort, [int]$OldTunnelPid) {
@@ -558,13 +586,14 @@ if ($SelfHost) {
             $opened = $false
             for ($i = 0; $i -lt 150 -and $self.BackendState -ne 'Running'; $i++) {
                 Start-Sleep -Seconds 2
-                Write-Progress -Activity 'Novel Reader' -Status 'Chờ đăng nhập Tailscale trong trình duyệt' -PercentComplete ([int](100 * $i / 150))
+                Write-Progress -Activity 'Tailscale' -Status 'Chờ đăng nhập trong trình duyệt' -SecondsRemaining (2 * (149 - $i))
                 if (-not $opened) {
                     $link = [regex]::Match([string](Get-Content "$funnelLog.up", "$funnelLog.up.err" -Raw -ErrorAction SilentlyContinue), 'https://login\.tailscale\.com/\S+')
                     if ($link.Success) { Start-Process $link.Value; $opened = $true }
                 }
                 $self = (& $tailscaleExe status --json | ConvertFrom-Json)
             }
+            Write-Progress -Activity 'Tailscale' -Completed
             if ($self.BackendState -ne 'Running') { Stop-Process -Id $upProcess.Id -ErrorAction SilentlyContinue; throw "Chưa đăng nhập được Tailscale (trạng thái: $($self.BackendState)). Chạy lại sau khi đăng nhập." }
         }
         # Lần đầu Funnel có thể chờ bạn bật trong trang quản trị tailnet; quá 30 giây thì dừng và in hướng dẫn.
@@ -708,8 +737,8 @@ if ($Publish) {
     } finally { Pop-Location }
 }
 
-Stop-Step
 # Only retire running backends/tunnels after the production website has switched.
 try {
     Invoke-DeployCleanup $work -Retire:$Publish -OldPort $previous.port -OldTunnelPid $previous.tunnelPid
 } catch { Write-Warning "Chưa dọn được tài nguyên cũ: $($_.Exception.Message)" }
+Stop-Step
