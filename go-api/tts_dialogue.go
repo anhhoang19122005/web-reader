@@ -2,118 +2,168 @@ package readerapi
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const dialogueTTSMode = "dialogue-v1"
 
-const (
-	dialogueTitle = `(?i:anh|ông|chàng|cậu|hắn|cô|bà|nàng|chị|ả)`
-	dialogueName  = `\p{Lu}[\p{L}\p{M}]*(?:[ \t]+\p{Lu}[\p{L}\p{M}]*){0,3}`
-	dialogueVerb  = `(?i:nói|hỏi|đáp|trả lời|thì thầm|lẩm bẩm|quát|kêu lên|hét lên|lên tiếng|tiếp lời|bảo)`
-	dialogueWho   = `(` + dialogueTitle + `(?:[ \t]+` + dialogueName + `)?|` + dialogueName + `)`
-)
-
 var (
-	quotedDialogue = regexp.MustCompile(`“[^”\r\n]+”|"[^"\r\n]+"|«[^»\r\n]+»`)
-	dashedDialogue = regexp.MustCompile(`(?m)^[ \t]*[—–-][ \t]+[^\r\n]+`)
-	dialogueAside  = regexp.MustCompile(`[ \t]+[—–-][ \t]+`)
-	dialogueBefore = regexp.MustCompile(dialogueWho + `[ \t]+` + dialogueVerb + `[ \t]*:[ \t]*$`)
-	dialogueAfter  = regexp.MustCompile(`^[ \t]*,?[ \t]*` + dialogueWho + `[ \t]+` + dialogueVerb + `(?:$|[^\p{L}\p{M}])`)
-	dialogueTitles = regexp.MustCompile(`(?:^|[^\p{L}\p{M}])(` + dialogueTitle + `)[ \t]+(` + dialogueName + `)`)
+	quoteMarks    = regexp.MustCompile(`["“”«»]`)
+	dashLines     = regexp.MustCompile(`(?m)^[ \t]*[—–―－-](?:[ \t]+[^\r\n]+|[\p{L}“"][^\r\n]*)`)
+	dialogueAside = regexp.MustCompile(`[ \t]+[—–―－-][ \t]+`)
 )
-
-func titleRole(word string) string {
-	switch strings.ToLower(word) {
-	case "anh", "ông", "chàng", "cậu", "hắn":
-		return "male"
-	case "cô", "bà", "nàng", "chị", "ả":
-		return "female"
-	}
-	return ""
-}
 
 type dialogueSpan struct {
 	start, end int
-	speaker    string
+	dashed     bool
 }
 
-func dialogueSpeaker(pattern *regexp.Regexp, text string) string {
-	if match := pattern.FindStringSubmatch(text); match != nil {
-		return match[1]
+func quoteStart(r rune) bool { return r == '“' || r == '"' || r == '«' }
+
+func closingQuote(open, close rune) bool {
+	return open == '“' && close == '”' || open == '"' && close == '"' || open == '«' && close == '»'
+}
+
+func atLineStart(text string, pos int) bool {
+	line := text[strings.LastIndexByte(text[:pos], '\n')+1 : pos]
+	return strings.TrimSpace(line) == ""
+}
+
+// Some EPUBs use a second opening curly quote as the closing mark.
+func reversedCurlyCloser(text string, start, end int) bool {
+	before := text[:start]
+	trimmed := strings.TrimRightFunc(before, unicode.IsSpace)
+	last, _ := utf8.DecodeLastRuneInString(trimmed)
+	if !strings.ContainsRune(".!?…", last) {
+		return false
 	}
-	return ""
+	after := text[end:]
+	next, _ := utf8.DecodeRuneInString(after)
+	if strings.ContainsRune(".!?…", next) {
+		return true
+	}
+	if len(before) != len(trimmed) && unicode.IsSpace(next) && next != '\n' && next != '\r' {
+		return true
+	}
+	return readAttribution(after, false).identified()
 }
 
-// Evidence comes from attribution and narrative titles, never from a character's name alone.
-func dialogueChunks(text string) []ttsChunk {
-	quotes := quotedDialogue.FindAllStringIndex(text, -1)
-	dashes := dashedDialogue.FindAllStringIndex(text, -1)
+func quoteSpans(text string) []dialogueSpan {
 	var spans []dialogueSpan
-	var narration strings.Builder
-	for len(quotes) > 0 || len(dashes) > 0 {
-		var span dialogueSpan
-		if len(dashes) > 0 && (len(quotes) == 0 || dashes[0][0] < quotes[0][0]) {
-			start, end := dashes[0][0], dashes[0][1]
-			dashes = dashes[1:]
-			for len(quotes) > 0 && quotes[0][0] < end {
-				quotes = quotes[1:]
-			}
-			line := strings.TrimLeftFunc(text[start:end], unicode.IsSpace)
-			spoken := strings.TrimLeftFunc(strings.TrimLeft(line, "-–—"), unicode.IsSpace)
-			span = dialogueSpan{start: end - len(spoken), end: end}
-			if aside := dialogueAside.FindStringIndex(spoken); aside != nil {
-				if speaker := dialogueSpeaker(dialogueAfter, spoken[aside[1]:]); speaker != "" {
-					span.end = span.start + aside[0]
-					span.speaker = speaker
+	open := -1
+	var opening rune
+	for _, mark := range quoteMarks.FindAllStringIndex(text, -1) {
+		pos, end := mark[0], mark[1]
+		current, _ := utf8.DecodeRuneInString(text[pos:end])
+		if open >= 0 {
+			body := text[open+utf8.RuneLen(opening) : pos]
+			validLength := len(body) <= 8192 && strings.Count(body, "\n\n") <= 3
+			if validLength {
+				close := closingQuote(opening, current)
+				if current == '"' && close && atLineStart(text, pos) {
+					// A straight quote beginning a new paragraph of speech is usually an opener.
+					rest, _, _ := strings.Cut(text[end:], "\n")
+					close = strings.TrimSpace(rest) == "" || strings.HasPrefix(rest, " ") && readAttribution(rest, false).identified()
+				}
+				if close || opening == '“' && current == '“' && !atLineStart(text, pos) && reversedCurlyCloser(text, pos, end) {
+					if strings.TrimSpace(body) != "" {
+						spans = append(spans, dialogueSpan{start: open, end: end})
+					}
+					open = -1
+					continue
+				}
+				// Preserve a nested quote of a different style inside the spoken text.
+				if current != opening && !atLineStart(text, pos) {
+					continue
 				}
 			}
-			if span.speaker == "" {
-				before := strings.TrimRightFunc(text[:start], unicode.IsSpace)
-				span.speaker = dialogueSpeaker(dialogueBefore, before[strings.LastIndexByte(before, '\n')+1:])
-			}
-		} else {
-			start, end := quotes[0][0], quotes[0][1]
-			quotes = quotes[1:]
-			head := text[strings.LastIndexByte(text[:start], '\n')+1 : start]
-			tail, _, _ := strings.Cut(text[end:], "\n")
-			speaker := dialogueSpeaker(dialogueAfter, tail)
-			if previous := dialogueSpeaker(dialogueBefore, head); previous != "" {
-				if speaker != "" && !strings.EqualFold(speaker, previous) {
-					speaker = ""
-				} else {
-					speaker = previous
-				}
-			}
-			span = dialogueSpan{start, end, speaker}
+			open = -1
 		}
-		spans = append(spans, span)
+		if quoteStart(current) {
+			open, opening = pos, current
+		}
 	}
+	return spans
+}
+
+func dialogueSpans(text string) []dialogueSpan {
+	quotes := quoteSpans(text)
+	spans := slices.Clone(quotes)
+	i := 0
+	for _, dash := range dashLines.FindAllStringIndex(text, -1) {
+		for i < len(quotes) && quotes[i].end <= dash[0] {
+			i++
+		}
+		if i < len(quotes) && quotes[i].start < dash[1] {
+			continue
+		}
+		spoken := strings.TrimLeftFunc(strings.TrimLeft(strings.TrimSpace(text[dash[0]:dash[1]]), "-–—―－"), unicode.IsSpace)
+		if spoken != "" {
+			start := dash[0] + strings.Index(text[dash[0]:dash[1]], spoken)
+			spans = append(spans, dialogueSpan{start: start, end: dash[1], dashed: true})
+		}
+	}
+	slices.SortFunc(spans, func(a, b dialogueSpan) int { return a.start - b.start })
+	return spans
+}
+
+type spokenSpan struct {
+	dialogueSpan
+	speaker dialogueSpeaker
+}
+
+func attributedDialogue(text string, spans []dialogueSpan) ([]spokenSpan, string) {
+	var spoken []spokenSpan
+	var narration strings.Builder
+	start := 0
+	for i, span := range spans {
+		next := len(text)
+		if i+1 < len(spans) {
+			next = spans[i+1].start
+		}
+		before := readAttribution(text[start:span.start], true)
+		after := readAttribution(text[span.end:next], false)
+		if span.dashed {
+			for _, aside := range dialogueAside.FindAllStringIndex(text[span.start:span.end], -1) {
+				tag := readAttribution(text[span.start+aside[1]:span.end], false)
+				if tag.identified() {
+					span.end = span.start + aside[0]
+					after = tag
+					break
+				}
+			}
+		}
+		speaker := reconcileAttribution(before, after)
+		narration.WriteString(text[start:span.start])
+		narration.WriteByte(0)
+		if speaker.identified() {
+			spoken = append(spoken, spokenSpan{span, speaker})
+		}
+		start = span.end
+	}
+	narration.WriteString(text[start:])
+	return spoken, narration.String()
+}
+
+func dialogueChunks(text string) []ttsChunk {
+	spans := dialogueSpans(text)
 	if len(spans) == 0 {
 		return chunkText(text)
 	}
-
-	end := 0
-	for _, span := range spans {
-		narration.WriteString(text[end:span.start])
-		narration.WriteByte('\n')
-		end = span.end
-	}
-	narration.WriteString(text[end:])
-	roles := make(map[string]string)
-	for _, match := range dialogueTitles.FindAllStringSubmatch(narration.String(), -1) {
-		name, role := strings.ToLower(strings.Join(strings.Fields(match[2]), " ")), titleRole(match[1])
-		if previous, found := roles[name]; found && previous != role {
-			roles[name] = ""
-		} else {
-			roles[name] = role
-		}
-	}
+	spoken, narration := attributedDialogue(text, spans)
+	roles, names, aliases := dialogueRoles(text, narration, spans, spoken)
 	chunks := []ttsChunk{}
 	offset := 0
 	appendChunks := func(part, role, speaker string) {
 		for _, chunk := range chunkText(part) {
+			if strings.IndexFunc(chunk.Text, func(r rune) bool {
+				return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsSymbol(r)
+			}) < 0 {
+				continue
+			}
 			chunk.ChunkIndex = len(chunks)
 			chunk.StartCharacter += offset
 			chunk.EndCharacter += offset
@@ -123,26 +173,22 @@ func dialogueChunks(text string) []ttsChunk {
 		}
 		offset += utf16Length([]rune(part))
 	}
-	end = 0
-	for _, span := range spans {
-		words := strings.Fields(span.speaker)
-		if len(words) == 0 {
+	end := 0
+	for _, span := range spoken {
+		role := span.speaker.role
+		name := span.speaker.name
+		if name != "" && role == "" && names[speakerIdentity(name)] == "" {
 			continue
 		}
-		role := titleRole(words[0])
-		name := words
-		if role != "" {
-			name = words[1:]
+		if canonical := aliases[speakerIdentity(name)]; canonical != "" {
+			name = canonical
 		}
-		speaker := strings.Join(name, " ")
 		if role == "" {
-			role = roles[strings.ToLower(speaker)]
+			role = roles[speakerIdentity(name)].role
 		}
-		if role != "" || speaker != "" {
-			appendChunks(text[end:span.start], "", "")
-			appendChunks(text[span.start:span.end], role, speaker)
-			end = span.end
-		}
+		appendChunks(text[end:span.start], "", "")
+		appendChunks(text[span.start:span.end], role, name)
+		end = span.end
 	}
 	appendChunks(text[end:], "", "")
 	return chunks
