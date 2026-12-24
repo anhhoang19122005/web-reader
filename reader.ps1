@@ -7,6 +7,7 @@
 #   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
 #   .\reader.ps1 -Stop               Dừng mọi thứ script chạy ngầm: tunnel, web, API, VieNeu
+#   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
@@ -24,7 +25,8 @@ param(
     [string]$DeployDirectory,
     [switch]$RetireProcesses,
     [int]$PreviousPort,
-    [int]$PreviousTunnelPid
+    [int]$PreviousTunnelPid,
+    [ValidateSet('Auto', 'Cpu', 'Gpu')][string]$LocalVoiceDevice = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -167,19 +169,23 @@ if ($Cleanup) {
     return
 }
 
+function Get-ReaderVieNeuProcesses($Processes) {
+    $venv = Join-Path $root 'test\VieNeu-TTS\.venv\'
+    $launchers = @($Processes | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($venv, 'OrdinalIgnoreCase') -and $_.CommandLine -like '*apps.openai_speech*' })
+    $launchers
+    # python.exe trong .venv chỉ là launcher; server thật là process con.
+    $Processes | Where-Object { $_.ParentProcessId -in $launchers.ProcessId -and $_.CommandLine -like '*apps.openai_speech*' }
+}
+
 # Nhận diện theo đường dẫn/tham số riêng của Reader, không theo PID đã lưu (PID có thể đã cấp cho process khác).
 # Tunnel dừng trước để Internet ngắt ngay. Cửa sổ dev (8081/3000) do bạn tự đóng.
 function Stop-Reader {
     $all = @(Get-CimInstance Win32_Process)
-    $venv = Join-Path $root 'test\VieNeu-TTS\.venv\'
-    $vieneu = @($all | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($venv, 'OrdinalIgnoreCase') -and $_.CommandLine -like '*apps.openai_speech*' })
-    # python.exe trong .venv chỉ là launcher; server thật là process con.
-    $vieneu += @($all | Where-Object { $_.ParentProcessId -in $vieneu.ProcessId -and $_.CommandLine -like '*apps.openai_speech*' })
     $groups = [ordered]@{
         'Tunnel' = @($all | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml'))) })
         'Web'    = @($all | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*node_modules/next/dist/bin/next start -p 3100 -H 127.0.0.1*' })
         'API'    = @($all | Where-Object { $_.ExecutablePath -and (Split-Path $_.ExecutablePath) -eq $work -and $_.Name -match '^reader-home-api(?:-\d+)?\.exe$' })
-        'VieNeu' = $vieneu
+        'VieNeu' = @(Get-ReaderVieNeuProcesses $all)
     }
     $tailscale = Get-Command tailscale -ErrorAction SilentlyContinue
     if ($tailscale -and ((& $tailscale.Source funnel status 2>$null) -join "`n") -match '127\.0\.0\.1:3100') {
@@ -261,9 +267,11 @@ function Initialize-VCRedist {
     if ($current -lt $minimum) { throw "Visual C++ Redistributable vẫn là $current. Cài thủ công: winget upgrade Microsoft.VCRedist.2015+.x64" }
 }
 
-function Test-VieNeuReady {
+function Test-VieNeuReady([string]$ExpectedBackend, [switch]$RequireCudaDevice) {
     try { $health = Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2 } catch { return $false }
     if ($health.status -ne 'ok' -or $health.sample_rate -ne 48000 -or -not $health.backend) { return $false }
+    if ($ExpectedBackend -and $health.backend -ne $ExpectedBackend) { return $false }
+    if ($RequireCudaDevice -and $health.device -notmatch '^cuda(?::\d+)?$') { return $false }
     # The Go API splits each chunk across this many streams (see go-api/vieneu.go).
     $env:VIENEU_MAX_STREAMS = [string]$health.max_streams
     Write-Host "VieNeu sẵn sàng trên port 8000: backend=$($health.backend), $($health.max_streams) luồng."
@@ -271,11 +279,41 @@ function Test-VieNeuReady {
 }
 
 # VieNeu: server Python local ở 127.0.0.1:8000. Máy mới tự clone + uv sync (bản CUDA nếu có card NVIDIA).
-function Start-VieNeu {
+function Start-VieNeu([ValidateSet('Auto', 'Cpu', 'Gpu')][string]$Device) {
     if ($env:VIENEU_ENABLED -eq 'false') { return }
+    $backend = $env:VIENEU_BACKEND
+    $runtimeDevice = $env:VIENEU_DEVICE
+    $expectedBackend = switch ($Device) {
+        Cpu { $runtimeDevice = 'cpu'; 'onnx' }
+        Gpu { $runtimeDevice = 'cuda'; 'pytorch' }
+    }
+    if ($expectedBackend) { $backend = $expectedBackend }
+
+    $nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($Device -eq 'Gpu') {
+        if (-not $nvidia) { throw 'VieNeu GPU cần card NVIDIA và driver có nvidia-smi.' }
+        $gpuList = & $nvidia.Source -L 2>$null
+        if ($LASTEXITCODE -ne 0 -or ($gpuList -join "`n") -notmatch '(?m)^GPU \d+:') {
+            throw 'Không tìm thấy GPU NVIDIA khả dụng cho VieNeu.'
+        }
+    }
     $env:VIENEU_API_URL = 'http://127.0.0.1:8000/v1'
-    if (Test-VieNeuReady) { return }
-    if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 8000 đang được dịch vụ khác sử dụng.' }
+    # Một số bản VieNeu chỉ báo backend, nên không dùng PyTorch để suy ra thiết bị CUDA.
+    if (Test-VieNeuReady -ExpectedBackend $expectedBackend -RequireCudaDevice:($Device -eq 'Gpu')) { return }
+    $listeners = @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count) {
+        $owners = @($listeners.OwningProcess | Select-Object -Unique)
+        $managed = @(Get-ReaderVieNeuProcesses (Get-CimInstance Win32_Process))
+        if ($Device -eq 'Auto' -or @($owners | Where-Object { $_ -notin $managed.ProcessId }).Count) {
+            throw 'Port 8000 đang được sử dụng. Reader chỉ đổi thiết bị cho VieNeu do launcher quản lý.'
+        }
+        Write-Host "Đang khởi động lại VieNeu để dùng $Device..."
+        Stop-Process -Id $owners
+        Wait-Process -Id $owners -Timeout 10 -ErrorAction SilentlyContinue
+        if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) {
+            throw 'VieNeu chưa nhả port 8000 sau khi dừng.'
+        }
+    }
     Initialize-VCRedist
     $repo = Join-Path $root 'test\VieNeu-TTS'
     if (-not (Test-Path (Join-Path $repo 'pyproject.toml'))) {
@@ -289,7 +327,7 @@ function Start-VieNeu {
     $python = Join-Path $repo '.venv\Scripts\python.exe'
     # Cài lại khi .venv hỏng (chép/đồng bộ từ máy khác trỏ tới Python không tồn tại),
     # hoặc khi máy có card NVIDIA mà .venv chưa có PyTorch CUDA (VIENEU_BACKEND=onnx để giữ CPU).
-    $gpu = $env:VIENEU_BACKEND -ne 'onnx' -and [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+    $gpu = $backend -ne 'onnx' -and $runtimeDevice -ne 'cpu' -and [bool]$nvidia
     # vieneu imports from src/ even when site-packages lost files (OneDrive), so import real dependencies too.
     $check = if ($gpu) { 'import vieneu._v3_turbo_engine.modeling_v3_turbo, torch; assert torch.cuda.is_available()' } else { 'import vieneu, numpy, onnxruntime' }
     $healthyVenv = $false
@@ -309,25 +347,33 @@ function Start-VieNeu {
     New-Item -ItemType Directory -Force -Path $work | Out-Null
     # GPU (uv sync --extra cuda): one stream runs at about real time, but 8 run at once,
     # so a chunk is ready roughly 6x sooner than on CPU. VIENEU_BACKEND=onnx forces CPU.
-    $backend = $env:VIENEU_BACKEND
     if (-not $backend) {
         $cuda = & $python -c "import importlib.util as u; print(bool(u.find_spec('torch')) and __import__('torch').cuda.is_available())" 2>$null
-        $backend = if ($cuda -eq 'True') { 'auto' } else { 'onnx' }
+        $backend = if ($runtimeDevice -ne 'cpu' -and $cuda -eq 'True') { 'auto' } else { 'onnx' }
+    }
+    if ($Device -eq 'Gpu' -and -not $healthyVenv) {
+        Push-Location $repo
+        try {
+            & $python -c $check 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'PyTorch không dùng được CUDA. Kiểm tra driver NVIDIA và log cài VieNeu.' }
+        } finally { Pop-Location }
     }
     $oldPort = $env:PORT; $oldHost = $env:HOST; $oldBackend = $env:VIENEU_BACKEND
+    $oldDevice = $env:VIENEU_DEVICE
     try {
         $env:PORT = '8000'; $env:HOST = '127.0.0.1'; $env:PYTHONUTF8 = '1'
         $env:VIENEU_BACKEND = $backend
+        $env:VIENEU_DEVICE = $runtimeDevice
         # CPU serves one stream; more would only share the same cores.
         $env:VIENEU_MAX_STREAMS = if ($backend -eq 'onnx') { '1' } else { '8' }
         # int8 can distort audio on CPUs without VNNI; opt in with VIENEU_PRECISION=int8.
         if (-not $env:VIENEU_PRECISION) { $env:VIENEU_PRECISION = 'fp32' }
         $process = Start-Process -FilePath $python -ArgumentList @('-m', 'apps.openai_speech') -WorkingDirectory $repo -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $work 'vieneu.stdout.log') -RedirectStandardError (Join-Path $work 'vieneu.stderr.log')
-    } finally { $env:PORT = $oldPort; $env:HOST = $oldHost; $env:VIENEU_BACKEND = $oldBackend }
+    } finally { $env:PORT = $oldPort; $env:HOST = $oldHost; $env:VIENEU_BACKEND = $oldBackend; $env:VIENEU_DEVICE = $oldDevice }
     # Lần đầu VieNeu tải model từ HuggingFace nên chờ lâu hơn.
     for ($i = 0; $i -lt 600; $i++) {
         Start-Sleep -Seconds 1
-        if (Test-VieNeuReady) { return }
+        if (Test-VieNeuReady -ExpectedBackend $expectedBackend) { return }
         if ($process.HasExited) { throw 'VieNeu không khởi động được. Xem .reader-deploy/vieneu.stderr.log.' }
     }
     throw 'VieNeu chưa sẵn sàng sau 10 phút. Xem .reader-deploy/vieneu.stderr.log.'
@@ -425,6 +471,10 @@ foreach ($line in Get-Content -LiteralPath $envFile) {
     }
 }
 if ([string]::IsNullOrWhiteSpace($env:MONGODB_URI)) { throw 'Thiếu MONGODB_URI trong .env.' }
+if (-not $PSBoundParameters.ContainsKey('LocalVoiceDevice') -and $env:READER_LOCAL_VOICE_DEVICE) {
+    if ($env:READER_LOCAL_VOICE_DEVICE -notin 'Auto', 'Cpu', 'Gpu') { throw 'READER_LOCAL_VOICE_DEVICE phải là Auto, Cpu hoặc Gpu.' }
+    $LocalVoiceDevice = $env:READER_LOCAL_VOICE_DEVICE
+}
 if ($Tailscale -and -not $SelfHost) { throw '-Tailscale phải đi cùng -SelfHost.' }
 if ($Domain) {
     if (-not $SelfHost -or $Tailscale) { throw '-Domain phải đi cùng -SelfHost và không dùng chung với -Tailscale.' }
@@ -439,7 +489,7 @@ $go = Use-Tool 'go' 'GoLang.Go'
 Write-Step 'Chuẩn bị giọng Piper (lần đầu tải ~130MB)'
 Initialize-Piper
 Write-Step 'Chuẩn bị giọng VieNeu (lần đầu có thể vài phút)'
-try { Start-VieNeu } catch {
+try { Start-VieNeu -Device $LocalVoiceDevice } catch {
     Remove-Item Env:VIENEU_API_URL -ErrorAction SilentlyContinue
     Write-Warning "Chạy tiếp không có giọng VieNeu: $($_.Exception.Message)"
 }
@@ -499,7 +549,8 @@ $env:PORT = [string]$Port
 $localApiUrl = "http://127.0.0.1:$Port"
 $headers = @{ 'X-Reader-Token' = $credentials.apiToken }
 $healthy = Test-ApiHealth $localApiUrl $headers
-if ($Restart -and $healthy) {
+$reloadForVoice = $LocalVoiceDevice -ne 'Auto' -and $env:VIENEU_API_URL
+if (($Restart -or $reloadForVoice) -and $healthy) {
     $pidPath = Join-Path $work 'api.pid'
     if (-not (Test-Path -LiteralPath $pidPath)) { throw 'Không tìm thấy PID của API do script quản lý.' }
     $managedPid = [int](Get-Content -LiteralPath $pidPath)
