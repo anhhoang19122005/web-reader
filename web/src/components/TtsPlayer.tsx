@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { Button } from "./ui/button";
-import { audioUrl, generateTts, getTtsChunks, getTtsVoices, type TtsChunk, type TtsGenerateResponse, type TtsMode } from "../lib/api";
+import { generateTts, getTtsChunks, getTtsVoices, ttsAudioSources, type TtsChunk, type TtsGenerateResponse, type TtsMode } from "../lib/api";
 import { useTtsSession } from "../lib/tts-session";
 import { followFxOptions, followOptions, useReadingPreferences } from "../lib/reading-preferences";
 import { audioPosition, resumePoint } from "../lib/tts-progress";
@@ -16,6 +16,26 @@ type TtsPayload = Parameters<typeof generateTts>[0];
 
 // play() rejects with AbortError when pause() or a new src arrives before it settles.
 const isPlayInterrupted = (exception: unknown) => exception instanceof DOMException && exception.name === "AbortError";
+const audioUnavailable = "Không tải được âm thanh của đoạn này. Bấm Nghe chương để thử lại.";
+
+function isSourceFailure(error: unknown, audio: HTMLAudioElement) {
+  if (isPlayInterrupted(error) || error instanceof DOMException && error.name === "NotAllowedError") return false;
+  return error instanceof DOMException && error.name === "NotSupportedError" || Boolean(audio.error && audio.error.code !== MediaError.MEDIA_ERR_ABORTED);
+}
+
+async function fetchAudioBuffer(path: string, signal: AbortSignal) {
+  for (const source of ttsAudioSources(path)) {
+    try {
+      const response = await fetch(source, { signal });
+      if (!response.ok || !response.headers.get("Content-Type")?.startsWith("audio/")) continue;
+      const blob = await response.blob();
+      if (blob.size > 0) return blob;
+    } catch {
+      if (signal.aborted) return;
+    }
+  }
+}
+
 type BufferedAudio = { index: number; settings: string; url: string };
 type PendingAudio = { index: number; settings: string; controller: AbortController };
 
@@ -49,6 +69,8 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
   const [error, setError] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const playVersion = useRef(0);
+  const sourceAttempt = useRef<number | null>(null);
+  const recoveredAudioKey = useRef("");
   const settingsVersion = useRef(0);
   const activeIndex = useRef(-1);
   const activeChunk = useRef<TtsChunk | null>(null);
@@ -242,11 +264,11 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     }
   }
 
-  function generateChunk(request: NonNullable<ReturnType<typeof chunkRequest>>) {
+  function generateChunk(request: NonNullable<ReturnType<typeof chunkRequest>>, refreshLink = false) {
     return queryClient.fetchQuery({
       queryKey: request.queryKey,
       queryFn: () => generateTts(request.payload),
-      staleTime: Infinity,
+      staleTime: refreshLink ? 0 : ttsAudioCacheTime,
       gcTime: ttsAudioCacheTime,
       retry: false,
     });
@@ -258,7 +280,7 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     await queryClient.prefetchQuery({
       queryKey: request.queryKey,
       queryFn: () => generateTts(request.payload),
-      staleTime: Infinity,
+      staleTime: ttsAudioCacheTime,
       gcTime: ttsAudioCacheTime,
       retry: false,
     });
@@ -269,14 +291,10 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     const controller = new AbortController();
     pendingAudio.current.set(request.audioKey, { index, settings: request.settings, controller });
     try {
-      const audio = await fetch(audioUrl(response.audioUrl), { signal: controller.signal });
-      if (!audio.ok) return;
-      const blob = await audio.blob();
-      if (controller.signal.aborted || version !== settingsVersion.current || activeChunkIndex !== activeIndex.current) return;
+      const blob = await fetchAudioBuffer(response.audioUrl, controller.signal);
+      if (!blob || controller.signal.aborted || version !== settingsVersion.current || activeChunkIndex !== activeIndex.current) return;
       bufferedAudio.current.set(request.audioKey, { index, settings: request.settings, url: URL.createObjectURL(blob) });
       trimAudioBuffer(activeChunkIndex, request.settings);
-    } catch {
-      // The next chunk can still be streamed from its URL when playback advances.
     } finally {
       if (pendingAudio.current.get(request.audioKey)?.controller === controller) pendingAudio.current.delete(request.audioKey);
     }
@@ -292,7 +310,7 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     await queryClient.prefetchQuery({
       queryKey: request.queryKey,
       queryFn: () => generateTts(request.payload),
-      staleTime: Infinity,
+      staleTime: ttsAudioCacheTime,
       gcTime: ttsAudioCacheTime,
       retry: false,
     });
@@ -307,51 +325,111 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     ]);
   }
 
-  async function play(index: number, auto = false) {
+  async function play(index: number, auto = false, recovering = false) {
     const request = chunkRequest(index);
-    if (!request) return;
+    const audio = audioRef.current;
+    if (!request || !audio) return;
+    const canResume = !recovering && loadedAudioKey.current === request.audioKey && audio.src && !audio.error;
+    const failedSource = recovering ? audio.currentSrc || audio.src : "";
+    const duration = Number.isFinite(audio.duration) ? audio.duration : durationSeconds.current;
+    const seek = activeIndex.current === index && (recovering || audio.error || canResume) && duration > 0
+      ? Math.min(1, audio.currentTime / duration)
+      : activeIndex.current < 0 && !auto && index === resume.index ? resume.fraction : 0;
     useTtsSession.setState({ running: true });
-    if (loadedAudioKey.current === request.audioKey && audioRef.current?.src) {
-      try { await audioRef.current.play(); } catch (exception) { if (!isPlayInterrupted(exception)) setError(exception instanceof Error ? exception.message : "Không thể phát audio."); }
-      return;
-    }
     const version = ++playVersion.current;
     const settings = settingsVersion.current;
+    const current = () => version === playVersion.current && settings === settingsVersion.current;
+    sourceAttempt.current = version;
+    if (!recovering) recoveredAudioKey.current = "";
     setError("");
-    setIsGenerating(true);
     try {
-      const response = await generateChunk(request);
-      if (version !== playVersion.current || settings !== settingsVersion.current) return;
-      const audio = audioRef.current;
-      if (!audio) return;
-      const buffered = bufferedAudio.current.get(request.audioKey);
+      if (canResume) {
+        try { await audio.play(); return; }
+        catch (exception) { if (!isSourceFailure(exception, audio)) throw exception; }
+      }
+      if (!current()) return;
+      setIsGenerating(true);
+      const staleBuffer = bufferedAudio.current.get(request.audioKey);
+      const buffered = recovering || canResume ? undefined : staleBuffer;
+      if (staleBuffer && !buffered) {
+        URL.revokeObjectURL(staleBuffer.url);
+        bufferedAudio.current.delete(request.audioKey);
+      }
       if (!buffered) {
         pendingAudio.current.get(request.audioKey)?.controller.abort();
         pendingAudio.current.delete(request.audioKey);
       }
-      pendingSeek.current = activeIndex.current < 0 && !auto && index === resume.index ? resume.fraction : 0;
-      durationSeconds.current = response.durationMs / 1000;
+      let response = await generateChunk(request);
+      if (!current()) return;
       activeIndex.current = index;
       activeChunk.current = request.chunk;
-      loadedAudioKey.current = request.audioKey;
-      activeAudioKey.current = buffered ? request.audioKey : "";
-      trimAudioBuffer(index, request.settings);
+      loadedAudioKey.current = "";
       setChunkIndex(index);
-      useTtsSession.setState({ marks: response.marks ?? [] });
-      onChunkChange(request.chunk, { auto });
-      audio.src = buffered?.url ?? audioUrl(response.audioUrl);
+      if (!recovering) onChunkChange(request.chunk, { auto });
       audio.volume = volume;
       audio.playbackRate = playbackRate;
-      await audio.play();
+
+      for (const refresh of [false, true]) {
+        if (refresh) response = await generateChunk(request, true);
+        if (!current()) return;
+        durationSeconds.current = response.durationMs / 1000;
+        useTtsSession.setState({ marks: response.marks ?? [] });
+        const sources = ttsAudioSources(response.audioUrl);
+        if (!refresh && buffered) sources.unshift(buffered.url);
+        const failed = sources.findIndex((source) => new URL(source, document.baseURI).href === failedSource);
+        if (failed >= 0) sources.push(...sources.splice(failed, 1));
+        for (const source of sources) {
+          pendingSeek.current = seek;
+          audio.src = source;
+          try {
+            await audio.play();
+            if (current()) {
+              loadedAudioKey.current = request.audioKey;
+              activeAudioKey.current = source === buffered?.url ? request.audioKey : "";
+              trimAudioBuffer(index, request.settings);
+            }
+            return;
+          } catch (exception) {
+            if (!current()) return;
+            if (exception instanceof DOMException && exception.name === "NotAllowedError") {
+              loadedAudioKey.current = request.audioKey;
+              activeAudioKey.current = source === buffered?.url ? request.audioKey : "";
+              throw exception;
+            }
+            if (!isSourceFailure(exception, audio)) throw exception;
+            if (source === buffered?.url && bufferedAudio.current.get(request.audioKey) === buffered) {
+              URL.revokeObjectURL(buffered.url);
+              bufferedAudio.current.delete(request.audioKey);
+            }
+          }
+        }
+      }
+      throw new Error(audioUnavailable);
     } catch (exception) {
-      // A pause() or a newer load while play() was pending is the user's own action, not a failure.
-      if (version === playVersion.current && !isPlayInterrupted(exception)) {
+      if (current() && !isPlayInterrupted(exception)) {
         useTtsSession.setState({ running: false, speechPlaying: false, autoplayChapterId: "" });
-        setError(exception instanceof Error ? exception.message : "Không thể tạo audio.");
+        const message = exception instanceof DOMException && exception.name === "NotAllowedError"
+          ? "Trình duyệt yêu cầu bạn bấm Nghe chương để phát âm thanh."
+          : exception instanceof Error ? exception.message : audioUnavailable;
+        setError(message);
       }
     } finally {
-      if (version === playVersion.current) setIsGenerating(false);
+      if (sourceAttempt.current === version) sourceAttempt.current = null;
+      if (current()) setIsGenerating(false);
     }
+  }
+
+  function handleAudioError() {
+    useTtsSession.setState({ speechPlaying: false });
+    const key = loadedAudioKey.current;
+    if (sourceAttempt.current !== null || !key || !useTtsSession.getState().running) return;
+    if (recoveredAudioKey.current !== key) {
+      recoveredAudioKey.current = key;
+      void play(activeIndex.current, true, true);
+      return;
+    }
+    useTtsSession.setState({ running: false, autoplayChapterId: "" });
+    setError(audioUnavailable);
   }
 
   function playNext(auto = false) {
@@ -391,9 +469,7 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
       <Button disabled={isGenerating} onClick={() => {
         if (!liveReading) { void play(displayedIndex); return; }
         const audio = audioRef.current;
-        if (audio?.paused) audio.play().catch((exception) => {
-          if (!isPlayInterrupted(exception)) setError(exception instanceof Error ? exception.message : "Không thể phát audio.");
-        });
+        if (audio?.paused) void play(displayedIndex);
         else audio?.pause();
       }}>
         {isGenerating ? "Đang tạo…" : liveReading ? (speechPlaying ? <><Icon name="pause" /> Tạm dừng</> : <><Icon name="play" /> Tiếp tục</>) : <><Icon name="play" /> Nghe chương</>}
@@ -456,7 +532,7 @@ export function TtsPlayer({ bookId, chapterId, nextChapterId, initialPosition, o
     </div><button className="settings-close" onClick={() => { onLayoutChange?.(); setSettingsOpen(false); }}>Đóng cài đặt giọng</button></div></details>
     {error && <p className="mt-3 text-sm error-message" role="alert">{error}</p>}
     {voices.data.length === 1 && voices.data[0].provider === "mock" && <p className="player-chunk-status mt-3 text-xs opacity-60">Đang dùng voice demo. Chạy lại reader.ps1 để dùng Edge-TTS miễn phí.</p>}
-    <audio ref={audioRef} className="mt-3 w-full" controls onLoadedMetadata={restoreAudioPosition} onCanPlay={restoreAudioPosition} onPlay={(event) => { if (!event.currentTarget.paused) useTtsSession.setState({ running: true }); }} onPlaying={() => { useTtsSession.setState({ speechPlaying: true }); void prefetchNext(activeIndex.current).catch(() => undefined); }} onPause={() => useTtsSession.setState({ speechPlaying: false })} onWaiting={() => useTtsSession.setState({ speechPlaying: false })} onError={() => useTtsSession.setState({ speechPlaying: false })} onEnded={() => { useTtsSession.setState({ speechPlaying: false }); playNext(true); }} onVolumeChange={(event) => setVolume(event.currentTarget.volume)} />
+    <audio ref={audioRef} className="mt-3 w-full" controls onLoadedMetadata={restoreAudioPosition} onCanPlay={restoreAudioPosition} onPlay={(event) => { if (!event.currentTarget.paused) useTtsSession.setState({ running: true }); }} onPlaying={() => { useTtsSession.setState({ speechPlaying: true }); void prefetchNext(activeIndex.current).catch(() => undefined); }} onPause={() => useTtsSession.setState({ speechPlaying: false })} onWaiting={() => useTtsSession.setState({ speechPlaying: false })} onError={handleAudioError} onEnded={() => { useTtsSession.setState({ speechPlaying: false }); playNext(true); }} onVolumeChange={(event) => setVolume(event.currentTarget.volume)} />
     <p className="player-chunk-status mt-2 text-muted">Đoạn {displayedIndex + 1}/{chunks.data.length} · Tự đọc chương kế tiếp đến khi bấm Dừng.</p>
   </div>;
 }

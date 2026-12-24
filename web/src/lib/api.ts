@@ -55,7 +55,9 @@ const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8081/a
 export const apiUrl = (path: string) => `${baseUrl}${path}`;
 // Signed audio links go straight to the tunnel so audio bytes skip the Vercel proxy.
 const audioBaseUrl = process.env.NEXT_PUBLIC_AUDIO_BASE_URL || baseUrl;
-export const audioUrl = (path: string) => `${audioBaseUrl}${path}`;
+export function ttsAudioSources(path: string) {
+  return [...new Set([`${audioBaseUrl}${path}`, apiUrl(path)])];
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const username = browserReader();
