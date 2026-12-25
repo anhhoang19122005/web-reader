@@ -1,5 +1,5 @@
 @echo off
-rem Nhap dup de chon che do chay reader.ps1. Hoac: reader.cmd 1|2|3|4|5|6|7 de bo qua menu.
+rem Nhap dup de chon che do chay reader.ps1. Hoac: reader.cmd 1|2|3|4|5|6|7|8 de bo qua menu.
 chcp 65001 >nul
 cd /d "%~dp0"
 set "PATH=%PATH%;%APPDATA%\npm"
@@ -13,8 +13,9 @@ echo   4  Self-host  Build lai API + web chay tren may nay qua tunnel (khong Ver
 echo   5  Tailscale  Nhu 4 nhung dung Tailscale Funnel (dia chi ts.net co dinh)
 echo   6  Domain     Nhu 4 nhung dung ten mien Cloudflare cua ban, co mat khau
 echo   7  STOP       Dung tunnel, web, API va VieNeu dang chay ngam
+echo   8  Zero Trust Web ^(3100^) + API local, dung connector Cloudflare da cai
 echo.
-choice /c 1234567 /n /m "Chon 1-7: "
+choice /c 12345678 /n /m "Chon 1-8: "
 set "pick=%errorlevel%"
 :run
 set "flags=-"
@@ -25,6 +26,7 @@ if "%pick%"=="4" set "flags=-Restart -SelfHost"
 if "%pick%"=="5" set "flags=-Restart -SelfHost -Tailscale"
 if "%pick%"=="6" set "flags=-Restart -SelfHost -Domain"
 if "%pick%"=="7" set "flags=-Stop"
+if "%pick%"=="8" set "flags=-Restart -LocalOnly"
 if "%flags%"=="-" (
   echo Lua chon khong hop le: %pick%
   pause
@@ -40,6 +42,10 @@ if %errorlevel%==0 (
 set "result=%errorlevel%"
 echo.
 if "%pick%"=="7" if %result%==0 goto end
+if "%pick%"=="8" if %result%==0 (
+  echo Hoan tat. Reader local: http://127.0.0.1:3100/library
+  goto end
+)
 if %result%==0 (echo Hoan tat. Dia chi web (che do 3, 4, 5, 6^) nam trong .reader-deploy\login.txt) else (echo That bai voi ma loi %result%. Xem thong bao phia tren.)
 :end
 pause

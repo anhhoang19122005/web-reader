@@ -42,6 +42,27 @@ Bản này dùng Go 1.27.5 và Next.js 16.5.3. Launcher ghim VieNeu 3.8.7 cho l�
 Mở lại Reader để nạp bản Go và web mới. Với Vercel, chạy `.\reader.ps1 -Restart -Publish`.
 Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 
+### Dùng connector Cloudflare Zero Trust đã cài
+
+Trong Cloudflare Zero Trust, kiểm tra connector của máy đã tham gia đúng tunnel
+và hostname hiện có trỏ đến `http://127.0.0.1:3100`. Mở `reader.cmd` và chọn
+**8 Zero Trust**, hoặc chạy từ thư mục gốc:
+
+```powershell
+.\reader.ps1 -Restart -LocalOnly
+```
+
+Launcher chạy Go API và Next.js trên máy này. Dịch vụ `Cloudflared` đã cài
+tiếp tục quản lý kết nối Cloudflare, kể cả sau khi dùng `reader.cmd 7` để dừng Reader.
+Kiểm tra `http://127.0.0.1:3100/library` trên máy trước, rồi mở hostname công khai.
+
+Nếu hai máy cùng nhận truy cập, dùng cùng MongoDB database và kho tệp dùng chung
+(ví dụ `STORAGE_PROVIDER=supabase` và cùng bucket). Cấp cùng `READER_ACCESS_TOKEN`
+và `READER_WEB_PASSWORD` bằng biến môi trường hoặc `.env` trên cả hai máy để phiên
+đăng nhập hoạt động xuyên suốt. `READER_ACCESS_TOKEN` là khóa của Reader, còn token
+tunnel chỉ dùng để cài connector Cloudflare. Giữ các khóa này riêng.
+Nếu đã chạy API với token khác, dừng Reader bằng `reader.cmd 7` trước khi chạy lại.
+
 ### Tài khoản và đồng bộ dữ liệu
 
 1. Dùng địa chỉ, tên đăng nhập admin `reader` và mật khẩu trong `.reader-deploy/login.txt`. Có thể đặt `READER_WEB_PASSWORD` trong `.env` để chọn mật khẩu admin. Giữ riêng các tệp này và `.reader-deploy/credentials.json`.
