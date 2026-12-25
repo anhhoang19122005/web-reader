@@ -13,7 +13,7 @@ foreach ($name in 'Resolve-ReaderCredentials', 'Stop-Reader', 'Get-ReaderVieNeuP
 $fixture = Join-Path ([IO.Path]::GetTempPath()) "reader-local-only-test-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $originalEnv = @{}
-foreach ($name in 'API_ACCESS_TOKEN', 'READER_ACCESS_TOKEN', 'READER_WEB_PASSWORD') { $originalEnv[$name] = [Environment]::GetEnvironmentVariable($name); Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+foreach ($name in 'API_ACCESS_TOKEN', 'READER_ACCESS_TOKEN', 'READER_WEB_PASSWORD', 'READER_DOMAIN') { $originalEnv[$name] = [Environment]::GetEnvironmentVariable($name); Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
 try {
     $credentialsPath = Join-Path $fixture 'credentials.json'
     $blocked = $false
@@ -61,9 +61,26 @@ try {
     Stop-Reader
     Assert (($global:readerLocalOnlyStopped -join ',') -eq '12') 'Stop touched an external connector or failed to stop Reader'
 
-    $LocalOnly = $true; $SelfHost = $true; $Tailscale = $false; $Domain = $false
+    $ZeroTrust = $true; $SelfHost = $true; $Tailscale = $false; $Domain = $false
     $Port = 8083; $localApiUrl = 'http://127.0.0.1:8083'
     $env:READER_WEB_PASSWORD = 'fixture-shared-password'
+    $env:READER_DOMAIN = 'reader.example.com'
+    $envFile = Join-Path $fixture '.env'
+    $domainSetup = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$Domain -or $ZeroTrust' }
+    Assert ([bool]$domainSetup) 'Zero Trust domain setup not found'
+    & ([scriptblock]::Create($domainSetup.Extent.Text))
+    $env:READER_DOMAIN = 'https://reader.example.com/path'
+    $blocked = $false
+    try { & ([scriptblock]::Create($domainSetup.Extent.Text)) } catch { $blocked = $true }
+    Assert $blocked 'Zero Trust accepted a URL as the hostname'
+    function Read-Host { param($Prompt) ' Reader.Example.com ' }
+    Remove-Item Env:READER_DOMAIN
+    & ([scriptblock]::Create($domainSetup.Extent.Text))
+    Assert ($env:READER_DOMAIN -ceq 'reader.example.com' -and !(Test-Path $envFile)) 'Domain prompt changed environment-only configuration'
+    Set-Content -LiteralPath $envFile -Value 'MONGODB_DATABASE=fixture'
+    Remove-Item Env:READER_DOMAIN
+    & ([scriptblock]::Create($domainSetup.Extent.Text))
+    Assert ((Get-Content -LiteralPath $envFile -Raw).Contains('READER_DOMAIN=reader.example.com')) 'Prompted domain was not saved to the existing configuration'
     # A recycled saved tunnel PID can point to the Windows service.
     @{ tunnelPid = 10; webPid = 0 } | ConvertTo-Json | Set-Content (Join-Path $work 'web-state.json')
     function Invoke-FixtureTool { $global:LASTEXITCODE = 0 }
@@ -80,13 +97,18 @@ try {
     function Stop-Step { }
     $selfHost = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$SelfHost' } | Select-Object -Last 1
     Assert ([bool]$selfHost) 'Self-host entry point not found'
-    & ([scriptblock]::Create($selfHost.Extent.Text))
+    $startupOutput = (& ([scriptblock]::Create($selfHost.Extent.Text)) 6>&1 | Out-String)
     $state = Get-Content (Join-Path $work 'web-state.json') -Raw | ConvertFrom-Json
-    Assert ($state.mode -eq 'LocalOnly' -and $state.apiPort -eq 8083 -and $state.webPid -eq 99 -and -not $state.tunnelPid) 'LocalOnly state does not retain Reader ownership'
+    Assert ($state.mode -eq 'ZeroTrust' -and $state.apiPort -eq 8083 -and $state.webPid -eq 99 -and -not $state.tunnelPid -and -not $state.tunnelUrl) 'Zero Trust state does not retain Reader ownership'
+    Assert ($state.publicUrl -eq 'https://reader.example.com') 'Public domain is missing from Reader state'
+    Assert ($startupOutput.Contains('Reader: https://reader.example.com/library')) 'Reader did not show its public URL'
+    Assert ($startupOutput.Contains('Origin cho connector Zero Trust: http://127.0.0.1:3100')) 'Connector origin diagnostic is missing'
+    $modeParameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ZeroTrust' }
+    Assert ($modeParameter.Extent.Text -match "Alias\('LocalOnly'\)") 'Existing LocalOnly entry point was removed'
     Assert ($global:readerLocalOnlyStarted.Count -eq 1 -and ($global:readerLocalOnlyStarted[0] -join ' ') -match 'next start -p 3100 -H 127.0.0.1') 'LocalOnly launched an unexpected process'
     Assert (($global:readerLocalOnlyStopped -join ',') -eq '12') 'LocalOnly stopped a reused external connector PID'
     Assert (!(Test-Path (Join-Path $work 'login.txt')) -and !(Test-Path (Join-Path $work 'tunnel-history.txt'))) 'LocalOnly persisted login secrets or tunnel history'
-    Write-Host 'PASS: shared env credentials, legacy fallback, missing/conflicting credentials, LocalOnly web startup/state and external connector preservation.'
+    Write-Host 'PASS: shared env credentials, legacy fallback, domain validation/prompt, public URL, Zero Trust startup/state and external connector preservation.'
 } finally {
     foreach ($name in $originalEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $originalEnv[$name]) }
     $resolvedFixture = (Resolve-Path -LiteralPath $fixture).Path

@@ -3,7 +3,7 @@
 #   .\reader.ps1 -Tunnel             API riêng + Cloudflare Quick Tunnel (không deploy)
 #   .\reader.ps1 -Publish            Như -Tunnel rồi cập nhật env + redeploy web trên Vercel
 #   .\reader.ps1 -Restart -Publish   Sau khi sửa backend: build lại API đang chạy
-#   .\reader.ps1 -LocalOnly          Go API + web 127.0.0.1:3100 cho connector Zero Trust do Dashboard quản lý
+#   .\reader.ps1 -ZeroTrust          Chạy Reader qua READER_DOMAIN với connector Zero Trust do Dashboard quản lý
 #   .\reader.ps1 -Restart -SelfHost  Không dùng Vercel: web Next.js chạy trên máy này, tunnel trỏ thẳng vào web
 #   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
@@ -17,7 +17,7 @@ param(
     [switch]$Tunnel,
     [switch]$Restart,
     [switch]$SelfHost,
-    [switch]$LocalOnly,
+    [Alias('LocalOnly')][switch]$ZeroTrust,
     [switch]$Tailscale,
     [switch]$Domain,
     [switch]$Stop,
@@ -62,14 +62,14 @@ if ($PSVersionTable.PSVersion -lt [version]'7.4') {
 
 $root = $PSScriptRoot
 $work = Join-Path $root '.reader-deploy'
-if ($LocalOnly) {
-    if ($Tunnel -or $Publish -or $Tailscale -or $Domain) { throw '-LocalOnly dùng connector Zero Trust đã cấu hình; không dùng chung với -Tunnel, -Publish, -Tailscale hoặc -Domain.' }
+if ($ZeroTrust) {
+    if ($Tunnel -or $Publish -or $Tailscale -or $Domain) { throw '-ZeroTrust dùng connector Zero Trust đã cấu hình; không dùng chung với -Tunnel, -Publish, -Tailscale hoặc -Domain.' }
     $SelfHost = $true
 }
 
 # Mỗi dòng ghi lại tiến độ theo số bước đã xong để đọc được cùng log của winget, npm và uv.
 $script:step = 0
-$script:stepTotal = if ($LocalOnly) { 7 } elseif ($SelfHost) { 8 } elseif ($Publish) { 7 } elseif ($Tunnel) { 6 } else { 5 }
+$script:stepTotal = if ($ZeroTrust) { 7 } elseif ($SelfHost) { 8 } elseif ($Publish) { 7 } elseif ($Tunnel) { 6 } else { 5 }
 $script:stepTimer = [Diagnostics.Stopwatch]::new()
 
 function Write-StepBar([string]$Text, [switch]$Completed) {
@@ -465,7 +465,7 @@ function Resolve-ReaderCredentials([string]$Path, [switch]$RequireShared) {
         if ($token -and $env:READER_ACCESS_TOKEN -and $token -cne $env:READER_ACCESS_TOKEN) { throw 'API_ACCESS_TOKEN và READER_ACCESS_TOKEN phải giống nhau khi cùng được cấu hình.' }
         if (-not $token) { $token = $env:READER_ACCESS_TOKEN }
         if ([string]::IsNullOrWhiteSpace($token) -or [string]::IsNullOrWhiteSpace($env:READER_WEB_PASSWORD)) {
-            throw '-LocalOnly cần API_ACCESS_TOKEN (hoặc READER_ACCESS_TOKEN) và READER_WEB_PASSWORD dùng chung giữa các máy, qua biến môi trường hoặc .env.'
+            throw '-ZeroTrust cần API_ACCESS_TOKEN (hoặc READER_ACCESS_TOKEN) và READER_WEB_PASSWORD dùng chung giữa các máy, qua biến môi trường hoặc .env.'
         }
         return @{ username = 'reader'; apiToken = $token; password = $env:READER_WEB_PASSWORD }
     }
@@ -481,7 +481,7 @@ function Resolve-ReaderCredentials([string]$Path, [switch]$RequireShared) {
 Update-Path
 $envFile = Join-Path $root '.env'
 Write-Step 'Kiểm tra cấu hình .env'
-if (-not (Test-Path -LiteralPath $envFile) -and (-not $LocalOnly -or [string]::IsNullOrWhiteSpace($env:MONGODB_URI))) {
+if (-not (Test-Path -LiteralPath $envFile) -and (-not $ZeroTrust -or [string]::IsNullOrWhiteSpace($env:MONGODB_URI))) {
     # Máy mới: tạo .env từ mẫu; chỉ MONGODB_URI là bí mật bắt buộc phải do bạn nhập.
     $example = Join-Path $root '.env.example'
     if (-not (Test-Path -LiteralPath $example)) { throw 'Thiếu cả .env lẫn .env.example.' }
@@ -493,7 +493,7 @@ if (-not (Test-Path -LiteralPath $envFile) -and (-not $LocalOnly -or [string]::I
 $envLines = if (Test-Path -LiteralPath $envFile) { Get-Content -LiteralPath $envFile }
 foreach ($line in $envLines) {
     if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
-        if (-not $LocalOnly -or [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Matches[1]))) {
+        if (-not $ZeroTrust -or [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Matches[1]))) {
             Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim('"').Trim("'")
         }
     }
@@ -504,15 +504,15 @@ if (-not $PSBoundParameters.ContainsKey('LocalVoiceDevice') -and $env:READER_LOC
     $LocalVoiceDevice = $env:READER_LOCAL_VOICE_DEVICE
 }
 if ($Tailscale -and -not $SelfHost) { throw '-Tailscale phải đi cùng -SelfHost.' }
-if ($Domain) {
-    if (-not $SelfHost -or $Tailscale) { throw '-Domain phải đi cùng -SelfHost và không dùng chung với -Tailscale.' }
+if ($Domain -and (-not $SelfHost -or $Tailscale)) { throw '-Domain phải đi cùng -SelfHost và không dùng chung với -Tailscale.' }
+if ($Domain -or $ZeroTrust) {
     $askDomain = [string]::IsNullOrWhiteSpace($env:READER_DOMAIN)
     if ($askDomain) { $env:READER_DOMAIN = Read-Host 'Địa chỉ web trên tên miền Cloudflare của bạn (ví dụ reader.tenmien.com)' }
     $env:READER_DOMAIN = $env:READER_DOMAIN.Trim().ToLowerInvariant()
     if ($env:READER_DOMAIN -notmatch '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$') { throw "READER_DOMAIN không hợp lệ: '$($env:READER_DOMAIN)'. Chỉ ghi tên, không có https:// hay dấu /." }
-    if ($askDomain) { Add-Content -LiteralPath $envFile -Value "`nREADER_DOMAIN=$($env:READER_DOMAIN)" -Encoding utf8 }
+    if ($askDomain -and (Test-Path -LiteralPath $envFile)) { Add-Content -LiteralPath $envFile -Value "`nREADER_DOMAIN=$($env:READER_DOMAIN)" -Encoding utf8 }
 }
-$credentials = Resolve-ReaderCredentials (Join-Path $work 'credentials.json') -RequireShared:$LocalOnly
+$credentials = Resolve-ReaderCredentials (Join-Path $work 'credentials.json') -RequireShared:$ZeroTrust
 $env:READER_ACCESS_TOKEN = $credentials.apiToken
 $env:API_ACCESS_TOKEN = $credentials.apiToken
 $env:READER_WEB_PASSWORD = $credentials.password
@@ -567,11 +567,11 @@ if (-not $PSBoundParameters.ContainsKey('Port') -and (Test-Path -LiteralPath $st
     $savedPort = (Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).port
     if ($savedPort -ge 1 -and $savedPort -le 65535) { $Port = [int]$savedPort }
 }
-if ($LocalOnly -and -not $PSBoundParameters.ContainsKey('Port') -and (Test-Path -LiteralPath (Join-Path $work 'web-state.json'))) {
+if ($ZeroTrust -and -not $PSBoundParameters.ContainsKey('Port') -and (Test-Path -LiteralPath (Join-Path $work 'web-state.json'))) {
     $savedPort = (Get-Content -LiteralPath (Join-Path $work 'web-state.json') -Raw | ConvertFrom-Json).apiPort
     if ($savedPort -ge 1 -and $savedPort -le 65535) { $Port = [int]$savedPort }
 }
-if (-not $LocalOnly) { @('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8 }
+if (-not $ZeroTrust) { @('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8 }
 $env:PORT = [string]$Port
 $localApiUrl = "http://127.0.0.1:$Port"
 $headers = @{ 'X-Reader-Token' = $credentials.apiToken }
@@ -621,13 +621,13 @@ if ($SelfHost) {
     Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
     $env:API_INTERNAL_URL = "$localApiUrl/api"
     # Đổi chế độ: tắt tunnel cũ trước khi chạy web.
-    $domainUrl = if ($Domain) { "https://$($env:READER_DOMAIN)" }
+    $domainUrl = if ($Domain -or $ZeroTrust) { "https://$($env:READER_DOMAIN)" }
     $savedTunnel = if ($webState.tunnelPid) {
         Get-CimInstance Win32_Process -Filter "ProcessId=$($webState.tunnelPid)" | Where-Object {
             $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml')))
         } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
     }
-    $sameMode = if ($LocalOnly) { $false } elseif ($Domain) { $webState.tunnelUrl -eq $domainUrl } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
+    $sameMode = if ($ZeroTrust) { $false } elseif ($Domain) { $webState.tunnelUrl -eq $domainUrl } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
     if ($savedTunnel -and -not $sameMode) { Stop-Process -Id $savedTunnel.Id; $savedTunnel = $null }
     Write-Step 'Cài và build web (lần đầu có thể vài phút)'
     Push-Location $webPath
@@ -648,10 +648,10 @@ if ($SelfHost) {
         if (-not $ready -and $web.HasExited) { throw 'Web không khởi động được. Xem .reader-deploy/web.stderr.log.' }
     }
     if (-not $ready) { throw 'Web chưa sẵn sàng. Xem .reader-deploy/web.stderr.log.' }
-    if ($LocalOnly) {
-        @{ mode = 'LocalOnly'; apiPort = $Port; webPid = $web.Id; tunnelUrl = $null; tunnelPid = $null } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
-        Write-Host "Reader sẵn sàng: $webUrl/library"
-        Write-Host "Zero Trust: đặt service của hostname thành $webUrl trong Dashboard."
+    if ($ZeroTrust) {
+        @{ mode = 'ZeroTrust'; apiPort = $Port; webPid = $web.Id; publicUrl = $domainUrl; tunnelUrl = $null; tunnelPid = $null } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
+        Write-Host "Reader: $domainUrl/library"
+        Write-Host "Origin cho connector Zero Trust: $webUrl"
         Stop-Step
         return
     }

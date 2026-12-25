@@ -45,16 +45,17 @@ Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 ### Dùng connector Cloudflare Zero Trust đã cài
 
 Trong Cloudflare Zero Trust, kiểm tra connector của máy đã tham gia đúng tunnel
-và hostname hiện có trỏ đến `http://127.0.0.1:3100`. Mở `reader.cmd` và chọn
+và route của hostname dùng service `http://127.0.0.1:3100`. Đặt `READER_DOMAIN`
+trong `.env`, ví dụ `READER_DOMAIN=reader.example.com`. Mở `reader.cmd` và chọn
 **8 Zero Trust**, hoặc chạy từ thư mục gốc:
 
 ```powershell
-.\reader.ps1 -Restart -LocalOnly
+.\reader.ps1 -Restart -ZeroTrust
 ```
 
-Launcher chạy Go API và Next.js trên máy này. Dịch vụ `Cloudflared` đã cài
-tiếp tục quản lý kết nối Cloudflare, kể cả sau khi dùng `reader.cmd 7` để dừng Reader.
-Kiểm tra `http://127.0.0.1:3100/library` trên máy trước, rồi mở hostname công khai.
+Mở địa chỉ `https://<READER_DOMAIN>/library` do launcher in ra. Go API và Next.js
+chạy trên máy này, còn `127.0.0.1:3100` là địa chỉ nội bộ để connector lấy nội dung.
+Dịch vụ `Cloudflared` đã cài vẫn chạy sau khi dùng `reader.cmd 7` để dừng Reader.
 
 Nếu hai máy cùng nhận truy cập, dùng cùng MongoDB database và kho tệp dùng chung
 (ví dụ `STORAGE_PROVIDER=supabase` và cùng bucket). Cấp cùng `READER_ACCESS_TOKEN`
