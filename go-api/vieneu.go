@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -44,6 +46,10 @@ func (a *App) offlineVoices() []ttsVoice {
 		for _, voice := range vieNeuVoices {
 			voices = append(voices, ttsVoice{ID: voice.id, Provider: "vieneu", Name: voice.preset + " · VieNeu Local", Language: "vi-VN", Gender: voice.gender, Style: "narrator"})
 		}
+	}
+	if selection := a.config.LocalVoiceSelection; selection != "" {
+		ids := strings.FieldsFunc(selection, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+		voices = slices.DeleteFunc(voices, func(voice ttsVoice) bool { return !slices.Contains(ids, voice.ID) })
 	}
 	return voices
 }

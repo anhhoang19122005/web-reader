@@ -10,6 +10,7 @@
 #   .\reader.ps1 -SelfHost -Domain -DomainTunnelName <tên> -Unattended   Khởi động khi đăng nhập Windows bằng tunnel đã chọn
 #   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
+# Khi mở trực tiếp, tick các giọng local muốn dùng. Sau 5 giây không thao tác, dùng các giọng VieNeu.
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
@@ -268,8 +269,66 @@ function Stop-Reader {
 
 if ($Stop) { Stop-Reader; return }
 
+function Show-ReaderLocalVoiceMenu($Voices, [string[]]$DefaultIds) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = [Windows.Forms.Form]::new()
+    $timer = [Windows.Forms.Timer]::new()
+    try {
+        $form.Text = 'Gác Sách · Chọn giọng local'
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.ClientSize = [Drawing.Size]::new(416, 352)
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.KeyPreview = $true
+
+        $status = [Windows.Forms.Label]::new()
+        $status.SetBounds(16, 14, 384, 24)
+        $status.Text = 'Dùng lựa chọn mặc định sau 5 giây.'
+        $list = [Windows.Forms.CheckedListBox]::new()
+        $list.SetBounds(16, 42, 384, 248)
+        $list.CheckOnClick = $true
+        foreach ($voice in $Voices) { $list.Items.Add($voice.Label, $voice.Id -in $DefaultIds) | Out-Null }
+
+        $start = [Windows.Forms.Button]::new()
+        $start.SetBounds(290, 306, 110, 30)
+        $start.Text = 'Khởi động'
+        $start.DialogResult = [Windows.Forms.DialogResult]::OK
+        $form.Controls.AddRange(@($status, $list, $start))
+        $form.AcceptButton = $start
+        $form.ActiveControl = $list
+
+        $clock = [Diagnostics.Stopwatch]::new()
+        $pause = {
+            $timer.Stop()
+            $status.Text = 'Tick giọng muốn hiển thị, rồi bấm Khởi động.'
+        }.GetNewClosure()
+        $form.Add_KeyDown($pause)
+        $form.Add_MouseDown($pause)
+        $list.Add_MouseDown($pause)
+        $list.Add_MouseWheel($pause)
+        $list.Add_ItemCheck($pause)
+        $timer.Interval = 100
+        $timer.Add_Tick({
+            $remaining = 5 - [int][Math]::Floor($clock.Elapsed.TotalSeconds)
+            if ($remaining -le 0) {
+                $timer.Stop()
+                $form.DialogResult = [Windows.Forms.DialogResult]::Cancel
+            } else {
+                $status.Text = "Dùng lựa chọn mặc định sau $remaining giây."
+            }
+        }.GetNewClosure())
+        $form.Add_Shown({ $clock.Start(); $timer.Start() }.GetNewClosure())
+        if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return $DefaultIds }
+        foreach ($index in $list.CheckedIndices) { $Voices[$index].Id }
+    } finally {
+        $timer.Dispose()
+        $form.Dispose()
+    }
+}
+
 # Piper: piper.exe + 2 giọng Việt (~63MB/giọng), tự tải lần đầu. PIPER_ENABLED=false để bỏ qua.
-function Initialize-Piper {
+function Initialize-Piper([string[]]$VoiceIds) {
     if ($env:PIPER_ENABLED -eq 'false') { return }
     $piperDir = Join-Path $root 'tools\piper'
     $voicesDir = Join-Path $piperDir 'voices'
@@ -295,7 +354,11 @@ function Initialize-Piper {
         Remove-Item -Force $zipFile
         Remove-Item -Recurse -Force $tmpDir
     }
-    foreach ($name in @('duy_oryx.onnx', 'duy_oryx.onnx.json', 'ngoc_ngan.onnx', 'ngoc_ngan.onnx.json')) {
+    $models = @(
+        if ('local-duyoryx-sieutram' -in $VoiceIds) { 'duy_oryx.onnx'; 'duy_oryx.onnx.json' }
+        if ('local-ngocngan-kechuyen' -in $VoiceIds) { 'ngoc_ngan.onnx'; 'ngoc_ngan.onnx.json' }
+    )
+    foreach ($name in $models) {
         $file = Join-Path $voicesDir $name
         $minimum = if ($name.EndsWith('.json')) { 1KB } else { 1MB }
         if ((Test-Path $file) -and (Get-Item $file).Length -ge $minimum) { continue }
@@ -575,18 +638,43 @@ $env:READER_ACCESS_TOKEN = $credentials.apiToken
 $env:API_ACCESS_TOKEN = $credentials.apiToken
 $env:READER_WEB_PASSWORD = $credentials.password
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+$localVoices = @(
+    @{ Id = 'vieneu-thien-tam-duc'; Label = 'Thiền Tâm Đức · VieNeu' }
+    @{ Id = 'vieneu-hai-dang'; Label = 'Hải Đăng · VieNeu' }
+    @{ Id = 'vieneu-thien-minh'; Label = 'Thiện Minh · VieNeu' }
+    @{ Id = 'vieneu-thanh-binh'; Label = 'Thanh Bình · VieNeu' }
+    @{ Id = 'vieneu-thai-son'; Label = 'Thái Sơn · VieNeu' }
+    @{ Id = 'vieneu-ngoc-linh'; Label = 'Ngọc Linh · VieNeu' }
+    @{ Id = 'vieneu-thuc-doan'; Label = 'Thục Đoan · VieNeu' }
+    @{ Id = 'local-duyoryx-sieutram'; Label = 'Duy Siêu Trầm · Piper' }
+    @{ Id = 'local-ngocngan-kechuyen'; Label = 'Ngọc Ngạn · Piper' }
+)
+$defaultLocalVoices = @($localVoices | Where-Object { $_.Id -like 'vieneu-*' -and $env:VIENEU_ENABLED -ne 'false' } | ForEach-Object { $_.Id })
+$selectedLocalVoices = $defaultLocalVoices
+if (-not $Unattended -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    try { $selectedLocalVoices = @(Show-ReaderLocalVoiceMenu $localVoices $defaultLocalVoices) }
+    catch { Write-Warning "Không mở được bảng chọn giọng local. Dùng mặc định: $($_.Exception.Message)" }
+}
+$env:PIPER_ENABLED = if ($selectedLocalVoices -like 'local-*') { 'true' } else { 'false' }
+$env:VIENEU_ENABLED = if ($selectedLocalVoices -like 'vieneu-*') { 'true' } else { 'false' }
+if ($env:VIENEU_ENABLED -eq 'false') { $env:VIENEU_API_URL = $null }
+
 Write-Step 'Kiểm tra/cài Go'
 $go = Use-Tool 'go' 'GoLang.Go'
-Write-Step 'Chuẩn bị giọng Piper (lần đầu tải ~130MB)'
-Initialize-Piper
-Write-Step 'Chuẩn bị giọng VieNeu (lần đầu có thể vài phút)'
+Write-Step $(if ($env:PIPER_ENABLED -eq 'true') { 'Chuẩn bị giọng Piper đã chọn' } else { 'Bỏ qua Piper' })
+Initialize-Piper $selectedLocalVoices
+Write-Step $(if ($env:VIENEU_ENABLED -eq 'true') { 'Chuẩn bị giọng VieNeu (lần đầu có thể vài phút)' } else { 'Bỏ qua VieNeu' })
 try { Start-VieNeu -Device $LocalVoiceDevice } catch {
     Remove-Item Env:VIENEU_API_URL -ErrorAction SilentlyContinue
     Write-Warning "Chạy tiếp không có giọng VieNeu: $($_.Exception.Message)"
 }
 if ($env:VIENEU_API_URL) {
     try { Start-VieNeuMemoryLog } catch { Write-Warning "Không ghi được RAM VieNeu: $($_.Exception.Message)" }
+} else {
+    $selectedLocalVoices = @($selectedLocalVoices | Where-Object { $_ -notlike 'vieneu-*' })
 }
+$env:READER_LOCAL_VOICE_IDS = if ($selectedLocalVoices.Count) { $selectedLocalVoices -join ',' } else { 'none' }
 
 $env:NEXT_PUBLIC_API_BASE_URL = '/api'
 
@@ -636,8 +724,9 @@ if (-not ($ZeroTrust -or $Unattended)) { @('Website: https://web-reader-six.verc
 $env:PORT = [string]$Port
 $localApiUrl = "http://127.0.0.1:$Port"
 $headers = @{ 'X-Reader-Token' = $credentials.apiToken }
-$healthy = Test-ApiHealth $localApiUrl $headers
-$reloadForVoice = $LocalVoiceDevice -ne 'Auto' -and $env:VIENEU_API_URL
+$apiHealth = try { Invoke-RestMethod "$localApiUrl/api/health" -Headers $headers -TimeoutSec 2 } catch { $null }
+$healthy = $apiHealth.status -eq 'UP'
+$reloadForVoice = ($LocalVoiceDevice -ne 'Auto' -and $env:VIENEU_API_URL) -or $apiHealth.localVoiceSelection -cne $env:READER_LOCAL_VOICE_IDS
 if (($Restart -or $reloadForVoice) -and $healthy) {
     $pidPath = Join-Path $work 'api.pid'
     if (-not (Test-Path -LiteralPath $pidPath)) { throw 'Không tìm thấy PID của API do script quản lý.' }
@@ -646,6 +735,7 @@ if (($Restart -or $reloadForVoice) -and $healthy) {
     $expected = Join-Path $work "reader-home-api-$Port.exe"
     if (-not $managed -or $managed.ExecutablePath -ne $expected) { throw 'API không thuộc script này; không tự dừng process khác.' }
     Stop-Process -Id $managedPid
+    Wait-Process -Id $managedPid -Timeout 10 -ErrorAction SilentlyContinue
     $healthy = $false
 }
 Write-Step 'Build và chạy API'
@@ -684,7 +774,7 @@ if ($SelfHost) {
         } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
     }
     $sameMode = if ($ZeroTrust) { $false } elseif ($Domain) {
-        $savedName = $webState.domainTunnelName ?? 'novel-reader'
+        $savedName = if ($webState.domainTunnelName) { $webState.domainTunnelName } else { 'novel-reader' }
         $webState.tunnelUrl -eq $domainUrl -and $savedName -eq $DomainTunnelName
     } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
     if ($savedTunnel -and -not $sameMode) { Stop-Process -Id $savedTunnel.Id; $savedTunnel = $null }

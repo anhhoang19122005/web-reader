@@ -23,13 +23,14 @@ import (
 const singleUserID = "00000000-0000-0000-0000-000000000001"
 
 type Config struct {
-	AccessToken     string
-	VieNeuURL       string
-	VieNeuStreams   int
-	MongoURI        string
-	MongoDatabase   string
-	StorageProvider string
-	StoragePath     string
+	AccessToken         string
+	LocalVoiceSelection string
+	VieNeuURL           string
+	VieNeuStreams       int
+	MongoURI            string
+	MongoDatabase       string
+	StorageProvider     string
+	StoragePath         string
 	// Cached audio unplayed for this many days is deleted; 0 keeps it forever.
 	AudioCacheMaxAgeDays int
 	SupabaseURL          string
@@ -91,6 +92,7 @@ func LoadConfig() Config {
 	}
 	return Config{
 		AccessToken:          os.Getenv("READER_ACCESS_TOKEN"),
+		LocalVoiceSelection:  strings.TrimSpace(os.Getenv("READER_LOCAL_VOICE_IDS")),
 		VieNeuURL:            strings.TrimRight(os.Getenv("VIENEU_API_URL"), "/"),
 		VieNeuStreams:        envInt("VIENEU_MAX_STREAMS", 1),
 		MongoURI:             env("MONGODB_URI", "mongodb://localhost:27017"),
@@ -184,7 +186,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err *apiError
 	switch {
 	case r.Method == http.MethodGet && path == "/health":
-		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})
+		health := map[string]string{"status": "UP"}
+		if trusted {
+			health["localVoiceSelection"] = a.config.LocalVoiceSelection
+		}
+		writeJSON(w, http.StatusOK, health)
 		return
 	case trusted && r.Method == http.MethodPost && path == "/reader/authenticate":
 		err = a.authenticateAccount(w, r)
