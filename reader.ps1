@@ -8,6 +8,7 @@
 #   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
 #   .\reader.ps1 -SelfHost -Domain -DomainTunnelName <tên> -Unattended   Khởi động khi đăng nhập Windows bằng tunnel đã chọn
+# READER_DOMAIN_TUNNEL_NAME trong .env giữ tên tunnel cố định khi chạy -SelfHost -Domain.
 #   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
 # Khi mở trực tiếp, tick giọng local và chọn thiết bị cho VieNeu. Sau 5 giây không thao tác, dùng mặc định.
@@ -550,7 +551,7 @@ function Initialize-DomainTunnel([string]$Cloudflared, [string]$HostName, [strin
     $config = Join-Path $work 'domain-tunnel.yml'
     # cloudflared ghi file này chỉ đọc và không ghi đè, nên phải xoá bằng -Force.
     $credentialsFile = Join-Path $work 'domain-tunnel.json'
-    Set-Content -LiteralPath $config -Value 'no-autoupdate: true' -Encoding ascii
+    if (-not (Test-Path -LiteralPath $config)) { Set-Content -LiteralPath $config -Value 'no-autoupdate: true' -Encoding ascii }
     if (-not (Test-Path -LiteralPath (Join-Path $HOME '.cloudflared\cert.pem'))) {
         if ($Unattended) { throw 'Cần chạy cloudflared tunnel login trước khi khởi động tự động.' }
         Write-Host 'Chưa đăng nhập Cloudflare: chọn tên miền của bạn trong trình duyệt vừa mở...'
@@ -567,6 +568,10 @@ function Initialize-DomainTunnel([string]$Cloudflared, [string]$HostName, [strin
         $tunnel = ((& $Cloudflared tunnel --config $config list --name $name --output json) -join "`n") | ConvertFrom-Json | Select-Object -First 1
         if (-not $tunnel) { throw "Không tìm thấy tunnel $name vừa tạo." }
     }
+    # Xác nhận tên miền trước khi thay credentials hoặc cấu hình của connector đang chạy.
+    $route = (& $Cloudflared tunnel --config $config route dns $tunnel.id $HostName 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "Không trỏ được $HostName vào tunnel '$Name'. Kiểm tra READER_DOMAIN_TUNNEL_NAME: $route" }
+    if ($route -notmatch "(^|\s)$([regex]::Escape($HostName))(\s|$)") { throw "$HostName không thuộc tên miền đã đăng nhập Cloudflare: $route" }
     # Máy khác, hoặc tunnel đã bị xoá rồi tạo lại: tải lại credentials của đúng tunnel.
     $saved = if (Test-Path -LiteralPath $credentialsFile) { (Get-Content -LiteralPath $credentialsFile -Raw | ConvertFrom-Json).TunnelID }
     if ($saved -ne $tunnel.id) {
@@ -574,11 +579,6 @@ function Initialize-DomainTunnel([string]$Cloudflared, [string]$HostName, [strin
         & $Cloudflared tunnel --config $config token --cred-file $credentialsFile $tunnel.id | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Không tải được credentials của tunnel $name." }
     }
-    # Không dùng --overwrite-dns: bản ghi có sẵn có thể thuộc dịch vụ khác.
-    $route = (& $Cloudflared tunnel --config $config route dns $tunnel.id $HostName 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw "Không trỏ được DNS cho $HostName (có thể đã có bản ghi khác, hãy đổi tên hoặc xoá bản ghi đó): $route" }
-    # Sai tên miền thì cloudflared vẫn báo thành công nhưng tạo reader.a.com.b.com.
-    if ($route -notmatch "(^|\s)$([regex]::Escape($HostName))(\s|$)") { throw "$HostName không thuộc tên miền đã đăng nhập. Xoá bản ghi DNS vừa tạo, xoá ~/.cloudflared/cert.pem rồi chạy lại để chọn đúng tên miền: $route" }
     @(
         'no-autoupdate: true'
         "tunnel: $($tunnel.id)"
@@ -788,8 +788,15 @@ if ($SelfHost) {
     $webPath = Join-Path $root 'web'
     Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
     $env:API_INTERNAL_URL = "$localApiUrl/api"
-    # Đổi chế độ: tắt tunnel cũ trước khi chạy web.
     $domainUrl = if ($Domain -or $ZeroTrust) { "https://$($env:READER_DOMAIN)" }
+    if ($Domain -and -not $PSBoundParameters.ContainsKey('DomainTunnelName')) {
+        $configuredName = ([string]$env:READER_DOMAIN_TUNNEL_NAME).Trim()
+        if (-not $configuredName -and $webState.tunnelUrl -eq $domainUrl) { $configuredName = $webState.domainTunnelName }
+        if ($configuredName) {
+            if ($configuredName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]*$') { throw 'READER_DOMAIN_TUNNEL_NAME không hợp lệ.' }
+            $DomainTunnelName = $configuredName
+        }
+    }
     $savedTunnel = if ($webState.tunnelPid) {
         Get-CimInstance Win32_Process -Filter "ProcessId=$($webState.tunnelPid)" | Where-Object {
             $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml')))
@@ -799,7 +806,15 @@ if ($SelfHost) {
         $savedName = if ($webState.domainTunnelName) { $webState.domainTunnelName } else { 'novel-reader' }
         $webState.tunnelUrl -eq $domainUrl -and $savedName -eq $DomainTunnelName
     } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
-    if ($savedTunnel -and -not $sameMode) { Stop-Process -Id $savedTunnel.Id; $savedTunnel = $null }
+    $domainConfig = $null
+    if ($savedTunnel -and -not $sameMode) {
+        if ($Domain) {
+            $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
+            $domainConfig = Initialize-DomainTunnel $cloudflared $env:READER_DOMAIN $webUrl $DomainTunnelName
+        }
+        Stop-Process -Id $savedTunnel.Id
+        $savedTunnel = $null
+    }
     $old = if ($webState.webPid) { Get-CimInstance Win32_Process -Filter "ProcessId=$($webState.webPid)" }
     $managedWeb = $old.Name -eq 'node.exe' -and $old.CommandLine -like '*node_modules/next/dist/bin/next start -p 3100 -H 127.0.0.1*'
     $ready = $false
@@ -896,7 +911,7 @@ if ($SelfHost) {
         $webTunnelPid = $webState.tunnelPid
     } elseif ($Domain) {
         $cloudflared = Use-Tool 'cloudflared' 'Cloudflare.cloudflared'
-        $domainConfig = Initialize-DomainTunnel $cloudflared $env:READER_DOMAIN $webUrl $DomainTunnelName
+        if (-not $domainConfig) { $domainConfig = Initialize-DomainTunnel $cloudflared $env:READER_DOMAIN $webUrl $DomainTunnelName }
         $log = Join-Path $work 'domain-tunnel.log'
         $tunnelProcess = Start-Process -FilePath $cloudflared -ArgumentList @('tunnel', '--config', "`"$domainConfig`"", 'run') -WindowStyle Hidden -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.stdout"
         $webTunnelUrl = $domainUrl
