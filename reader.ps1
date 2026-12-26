@@ -8,7 +8,7 @@
 #   .\reader.ps1 -Restart -SelfHost -Tailscale   Như trên nhưng dùng Tailscale Funnel (địa chỉ <máy>.<tailnet>.ts.net cố định)
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
 #   .\reader.ps1 -SelfHost -Domain -DomainTunnelName <tên> -Unattended   Khởi động khi đăng nhập Windows bằng tunnel đã chọn
-#   .\reader.ps1 -Stop               Dừng mọi thứ script chạy ngầm: tunnel, web, API, VieNeu
+#   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
@@ -189,14 +189,65 @@ function Get-ReaderVieNeuProcesses($Processes) {
 }
 
 # Nhận diện theo đường dẫn/tham số riêng của Reader, không theo PID đã lưu (PID có thể đã cấp cho process khác).
-# Tunnel dừng trước để Internet ngắt ngay. Cửa sổ dev (8081/3000) do bạn tự đóng.
+# Tunnel dừng trước để Internet ngắt ngay.
 function Stop-Reader {
     $all = @(Get-CimInstance Win32_Process)
+    $apiPath = (Join-Path $root 'go-api').Replace("'", "''")
+    $webPath = (Join-Path $root 'web').Replace("'", "''")
+    $nextCli = [regex]::Escape((Join-Path $root 'web\node_modules\next\dist\bin\next'))
+    $nextDev = '(?:^|[\s"'']){0}(?:\.js)?["'']?\s+dev(?:\s|$)' -f $nextCli
+    $devRoots = @($all | Where-Object {
+        $command = $_.CommandLine
+        if ($command -and $_.Name -eq 'pwsh.exe') {
+            ($command.Contains("Set-Location -LiteralPath '$apiPath';") -and $command -match '\srun\s+\./cmd/local\s*"?$') -or
+            ($command.Contains("Set-Location -LiteralPath '$webPath';") -and $command -match '\srun\s+dev\s*"?$')
+        } elseif ($command -and $_.Name -eq 'node.exe') {
+            $command.Replace('/', '\') -match $nextDev
+        }
+    })
+    # Go dev ở các phiên cũ chỉ có đường dẫn tương đối trên dòng lệnh. Xác thực API trước khi dừng.
+    $goRunners = @($all | Where-Object { $_.Name -eq 'go.exe' -and $_.CommandLine -match '\srun\s+\./cmd/local\s*$' })
+    if ($goRunners.Count) {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8081 -ErrorAction SilentlyContinue)
+        $legacyApi = $all | Where-Object { $_.Name -eq 'local.exe' -and $_.ProcessId -in $listeners.OwningProcess -and $_.ParentProcessId -in $goRunners.ProcessId } | Select-Object -First 1
+        $credentialsPath = Join-Path $work 'credentials.json'
+        if ($legacyApi -and (Test-Path -LiteralPath $credentialsPath)) {
+            try {
+                $token = (Get-Content -LiteralPath $credentialsPath -Raw | ConvertFrom-Json).apiToken
+                if ($token -and (Invoke-RestMethod 'http://127.0.0.1:8081/api/health' -Headers @{ 'X-Reader-Token' = $token } -TimeoutSec 3).status -eq 'UP') {
+                    $devRoots += $goRunners | Where-Object { $_.ProcessId -eq $legacyApi.ParentProcessId }
+                }
+            } catch { Write-Verbose 'Không xác minh được phiên Go dev cũ.' }
+        }
+    }
+    $children = $all | Group-Object ParentProcessId -AsHashTable -AsString
+    $pending = [Collections.Generic.Queue[object]]::new()
+    $devIds = [Collections.Generic.HashSet[uint32]]::new()
+    foreach ($process in $devRoots) { $pending.Enqueue($process) }
+    while ($pending.Count) {
+        $process = $pending.Dequeue()
+        if (-not $devIds.Add([uint32]$process.ProcessId)) { continue }
+        foreach ($child in $children[[string]$process.ProcessId]) {
+            if ($child.CreationDate -ge $process.CreationDate) { $pending.Enqueue($child) }
+        }
+    }
+    $piperPath = Join-Path $root 'tools\piper\piper.exe'
+    $voiceLog = Join-Path $work 'vieneu-mem.log'
+    $voiceMonitors = @($all | Where-Object {
+        if ($_.Name -ne 'pwsh.exe' -or $_.CommandLine -notmatch '(?:^|\s)-EncodedCommand\s+([A-Za-z0-9+/=]+)(?:\s|$)') { return $false }
+        try {
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+            $command.Contains("Add-Content -LiteralPath '$voiceLog'")
+        } catch { $false }
+    })
     $groups = [ordered]@{
         'Tunnel' = @($all | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml'))) })
         'Web'    = @($all | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*node_modules/next/dist/bin/next start -p 3100 -H 127.0.0.1*' })
         'API'    = @($all | Where-Object { $_.ExecutablePath -and (Split-Path $_.ExecutablePath) -eq $work -and $_.Name -match '^reader-home-api(?:-\d+)?\.exe$' })
+        'Local'  = @($all | Where-Object { $devIds.Contains([uint32]$_.ProcessId) })
         'VieNeu' = @(Get-ReaderVieNeuProcesses $all)
+        'Piper'  = @($all | Where-Object { $_.ExecutablePath -eq $piperPath -and -not $devIds.Contains([uint32]$_.ProcessId) })
+        'Theo dõi VieNeu' = $voiceMonitors
     }
     $tailscale = Get-Command tailscale -ErrorAction SilentlyContinue
     if ($tailscale -and ((& $tailscale.Source funnel status 2>$null) -join "`n") -match '127\.0\.0\.1:3100') {
@@ -557,9 +608,12 @@ if (-not ($Tunnel -or $Publish -or $SelfHost)) {
     Remove-Item Env:NEXT_PUBLIC_AUDIO_BASE_URL -ErrorAction SilentlyContinue
     $env:AUTO_MIGRATE = 'true'
     $env:PORT = '8081'
-    Start-Process pwsh -WorkingDirectory (Join-Path $root 'go-api') -ArgumentList @('-NoExit', '-NoProfile', '-Command', "& '$go' run ./cmd/local")
+    $apiPath = Join-Path $root 'go-api'
+    $apiCommand = "Set-Location -LiteralPath '$($apiPath.Replace("'", "''"))'; & '$($go.Replace("'", "''"))' run ./cmd/local"
+    Start-Process pwsh -WorkingDirectory $apiPath -ArgumentList @('-NoExit', '-NoProfile', '-Command', $apiCommand)
     $env:PORT = '3000'
-    Start-Process pwsh -WorkingDirectory $webPath -ArgumentList @('-NoExit', '-NoProfile', '-Command', "& '$npm' run dev")
+    $webCommand = "Set-Location -LiteralPath '$($webPath.Replace("'", "''"))'; & '$($npm.Replace("'", "''"))' run dev"
+    Start-Process pwsh -WorkingDirectory $webPath -ArgumentList @('-NoExit', '-NoProfile', '-Command', $webCommand)
     Write-Host 'Go API: http://localhost:8081/api/health'
     Write-Host 'Web: http://localhost:3000/library'
     @('Website: http://localhost:3000/library', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8
