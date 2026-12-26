@@ -11,7 +11,7 @@
 # READER_DOMAIN_TUNNEL_NAME trong .env giữ tên tunnel cố định khi chạy -SelfHost -Domain.
 #   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
-# Khi mở trực tiếp, tick giọng local và chọn thiết bị cho VieNeu. Sau 5 giây không thao tác, dùng mặc định.
+# Khi mở trực tiếp, chọn giọng local và thiết bị VieNeu trong terminal. Không bấm phím trong 5 giây thì dùng mặc định.
 # Máy mới tự cài PowerShell 7, Go, Node.js, Git, uv, cloudflared, Vercel CLI, VC++ Redistributable, Piper và VieNeu khi cần.
 # Bị chặn ExecutionPolicy: powershell -ExecutionPolicy Bypass -File .\reader.ps1
 # File phải giữ UTF-8 có BOM và cú pháp đọc được bằng Windows PowerShell 5.1 cho tới bước chuyển sang pwsh 7.
@@ -270,80 +270,52 @@ function Stop-Reader {
 
 if ($Stop) { Stop-Reader; return }
 
+function Read-ReaderVoiceKey {
+    if ([Console]::KeyAvailable) { [Console]::ReadKey($true).Key }
+}
+
 function Show-ReaderLocalVoiceMenu($Voices, [string[]]$DefaultIds, [string]$DefaultDevice) {
-    Add-Type -AssemblyName System.Windows.Forms
-    $form = [Windows.Forms.Form]::new()
-    $timer = [Windows.Forms.Timer]::new()
-    try {
-        $form.Text = 'Gác Sách · Chọn giọng local'
-        $form.StartPosition = 'CenterScreen'
-        $form.FormBorderStyle = 'FixedDialog'
-        $form.ClientSize = [Drawing.Size]::new(416, 396)
-        $form.TopMost = $true
-        $form.MaximizeBox = $false
-        $form.MinimizeBox = $false
-        $form.KeyPreview = $true
+    $checked = [bool[]]::new($Voices.Count)
+    $device = $DefaultDevice
+    $deviceKeys = @{ A = 'Auto'; C = 'Cpu'; G = 'Gpu' }
+    $deviceLabels = @{ Auto = 'Tự động'; Cpu = 'CPU'; Gpu = 'GPU NVIDIA (CUDA)' }
+    Write-Host "`nChọn giọng local"
+    for ($index = 0; $index -lt $Voices.Count; $index++) {
+        $checked[$index] = $Voices[$index].Id -in $DefaultIds
+        $mark = if ($checked[$index]) { 'x' } else { ' ' }
+        Write-Host ('  {0}. [{1}] {2}' -f ($index + 1), $mark, $Voices[$index].Label)
+    }
+    Write-Host "Thiết bị VieNeu: $($deviceLabels[$device])"
+    Write-Host ('Phím số bật/tắt giọng. A = Tự động, C = CPU, G = GPU NVIDIA.')
+    Write-Host 'Enter để khởi động, Esc để dùng mặc định. Không bấm phím trong 5 giây sẽ tự khởi động.'
 
-        $status = [Windows.Forms.Label]::new()
-        $status.SetBounds(16, 14, 384, 24)
-        $status.Text = 'Dùng lựa chọn mặc định sau 5 giây.'
-        $list = [Windows.Forms.CheckedListBox]::new()
-        $list.SetBounds(16, 42, 384, 248)
-        $list.CheckOnClick = $true
-        foreach ($voice in $Voices) { $list.Items.Add($voice.Label, $voice.Id -in $DefaultIds) | Out-Null }
-
-        $deviceLabel = [Windows.Forms.Label]::new()
-        $deviceLabel.SetBounds(16, 309, 130, 24)
-        $deviceLabel.Text = 'Thiết bị VieNeu'
-        $devices = @('Auto', 'Cpu', 'Gpu')
-        $device = [Windows.Forms.ComboBox]::new()
-        $device.SetBounds(152, 305, 248, 26)
-        $device.DropDownStyle = 'DropDownList'
-        $device.AccessibleName = $deviceLabel.Text
-        $device.Items.AddRange(@('Tự động', 'CPU', 'GPU NVIDIA (CUDA)'))
-        $device.SelectedIndex = switch ($DefaultDevice) { Cpu { 1 }; Gpu { 2 }; default { 0 } }
-
-        $start = [Windows.Forms.Button]::new()
-        $start.SetBounds(290, 349, 110, 30)
-        $start.Text = 'Khởi động'
-        $start.DialogResult = [Windows.Forms.DialogResult]::OK
-        $form.Controls.AddRange(@($status, $list, $deviceLabel, $device, $start))
-        $form.AcceptButton = $start
-        $form.ActiveControl = $list
-
-        $clock = [Diagnostics.Stopwatch]::new()
-        $pause = {
-            $timer.Stop()
-            $status.Text = 'Chọn giọng và thiết bị, rồi bấm Khởi động.'
-        }.GetNewClosure()
-        $form.Add_KeyDown($pause)
-        $form.Add_MouseDown($pause)
-        $list.Add_MouseDown($pause)
-        $list.Add_MouseWheel($pause)
-        $list.Add_ItemCheck($pause)
-        $device.Add_DropDown($pause)
-        $device.Add_SelectedIndexChanged($pause)
-        $timer.Interval = 100
-        $timer.Add_Tick({
-            $remaining = 5 - [int][Math]::Floor($clock.Elapsed.TotalSeconds)
-            if ($remaining -le 0) {
-                $timer.Stop()
-                $form.DialogResult = [Windows.Forms.DialogResult]::Cancel
-            } else {
-                $status.Text = "Dùng lựa chọn mặc định sau $remaining giây."
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $waitingForInput = $true
+    while (-not $waitingForInput -or $clock.Elapsed.TotalSeconds -lt 5) {
+        $key = Read-ReaderVoiceKey
+        if ($null -eq $key) { Start-Sleep -Milliseconds 50; continue }
+        if ($key -eq 'Escape') { return @{ VoiceIds = $DefaultIds; Device = $DefaultDevice } }
+        if ($key -eq 'Enter') { break }
+        if ($waitingForInput) {
+            $waitingForInput = $false
+            Write-Host 'Đang chọn. Bấm Enter khi xong.'
+        }
+        if ($key.ToString() -match '^(?:D|NumPad)([1-9])$') {
+            $index = [int]$Matches[1] - 1
+            if ($index -lt $Voices.Count) {
+                $checked[$index] = -not $checked[$index]
+                $mark = if ($checked[$index]) { 'x' } else { ' ' }
+                Write-Host ('  {0}. [{1}] {2}' -f ($index + 1), $mark, $Voices[$index].Label)
             }
-        }.GetNewClosure())
-        $form.Add_Shown({ $form.Activate(); $clock.Start(); $timer.Start() }.GetNewClosure())
-        if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) {
-            return @{ VoiceIds = $DefaultIds; Device = $DefaultDevice }
+        } elseif ($deviceKeys.ContainsKey($key.ToString())) {
+            $device = $deviceKeys[$key.ToString()]
+            Write-Host "Thiết bị VieNeu: $($deviceLabels[$device])"
         }
-        return @{
-            VoiceIds = @(foreach ($index in $list.CheckedIndices) { $Voices[$index].Id })
-            Device = $devices[$device.SelectedIndex]
-        }
-    } finally {
-        $timer.Dispose()
-        $form.Dispose()
+    }
+    if ($waitingForInput -and $clock.Elapsed.TotalSeconds -ge 5) { Write-Host 'Đã hết 5 giây, dùng lựa chọn mặc định.' }
+    return @{
+        VoiceIds = @(for ($index = 0; $index -lt $Voices.Count; $index++) { if ($checked[$index]) { $Voices[$index].Id } })
+        Device = $device
     }
 }
 
@@ -671,15 +643,18 @@ $localVoices = @(
 )
 $defaultLocalVoices = @($localVoices | Where-Object { $_.Id -like 'vieneu-*' -and $env:VIENEU_ENABLED -ne 'false' } | ForEach-Object { $_.Id })
 $selectedLocalVoices = $defaultLocalVoices
-# Hộp thoại đọc tương tác từ Windows. Đầu vào console có thể đang bị chuyển hướng.
 if (-not $Unattended -and [Environment]::UserInteractive) {
-    try {
-        Write-Host 'Mở bảng chọn giọng local và thiết bị VieNeu...'
-        $voiceOptions = Show-ReaderLocalVoiceMenu $localVoices $defaultLocalVoices $LocalVoiceDevice
-        $selectedLocalVoices = $voiceOptions.VoiceIds
-        $LocalVoiceDevice = $voiceOptions.Device
+    if ([Console]::IsInputRedirected) {
+        Write-Host 'Đầu vào terminal đang chuyển hướng. Dùng lựa chọn giọng local mặc định.'
+    } else {
+        try {
+            $voiceOptions = Show-ReaderLocalVoiceMenu $localVoices $defaultLocalVoices $LocalVoiceDevice
+            $selectedLocalVoices = $voiceOptions.VoiceIds
+            $LocalVoiceDevice = $voiceOptions.Device
+        } catch {
+            Write-Warning "Không đọc được phím trong terminal. Dùng mặc định: $($_.Exception.Message)"
+        }
     }
-    catch { Write-Warning "Không mở được bảng chọn giọng local. Dùng mặc định: $($_.Exception.Message)" }
 }
 $env:PIPER_ENABLED = if ($selectedLocalVoices -like 'local-*') { 'true' } else { 'false' }
 $env:VIENEU_ENABLED = if ($selectedLocalVoices -like 'vieneu-*') { 'true' } else { 'false' }
