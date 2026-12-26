@@ -279,6 +279,7 @@ function Show-ReaderLocalVoiceMenu($Voices, [string[]]$DefaultIds, [string]$Defa
         $form.StartPosition = 'CenterScreen'
         $form.FormBorderStyle = 'FixedDialog'
         $form.ClientSize = [Drawing.Size]::new(416, 396)
+        $form.TopMost = $true
         $form.MaximizeBox = $false
         $form.MinimizeBox = $false
         $form.KeyPreview = $true
@@ -332,7 +333,7 @@ function Show-ReaderLocalVoiceMenu($Voices, [string[]]$DefaultIds, [string]$Defa
                 $status.Text = "Dùng lựa chọn mặc định sau $remaining giây."
             }
         }.GetNewClosure())
-        $form.Add_Shown({ $clock.Start(); $timer.Start() }.GetNewClosure())
+        $form.Add_Shown({ $form.Activate(); $clock.Start(); $timer.Start() }.GetNewClosure())
         if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) {
             return @{ VoiceIds = $DefaultIds; Device = $DefaultDevice }
         }
@@ -670,8 +671,10 @@ $localVoices = @(
 )
 $defaultLocalVoices = @($localVoices | Where-Object { $_.Id -like 'vieneu-*' -and $env:VIENEU_ENABLED -ne 'false' } | ForEach-Object { $_.Id })
 $selectedLocalVoices = $defaultLocalVoices
-if (-not $Unattended -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+# Hộp thoại đọc tương tác từ Windows. Đầu vào console có thể đang bị chuyển hướng.
+if (-not $Unattended -and [Environment]::UserInteractive) {
     try {
+        Write-Host 'Mở bảng chọn giọng local và thiết bị VieNeu...'
         $voiceOptions = Show-ReaderLocalVoiceMenu $localVoices $defaultLocalVoices $LocalVoiceDevice
         $selectedLocalVoices = $voiceOptions.VoiceIds
         $LocalVoiceDevice = $voiceOptions.Device
