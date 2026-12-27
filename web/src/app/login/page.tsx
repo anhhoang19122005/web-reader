@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Image from "next/image";
-import { Icon } from "@/components/Icon";
 import { readerDestination } from "@/lib/private-access";
 import forest from "../../../public/scenery/rungsuong.webp";
 import { LoginForm } from "./LoginForm";
@@ -14,21 +13,18 @@ export const metadata: Metadata = {
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const { next, invalid } = await searchParams;
   return (
-    <main className={styles.page}>
-      <div className={styles.cover}>
-        <Image src={forest} alt="" fill sizes="(max-width: 760px) 100vw, 54vw" className={styles.photo} loading="eager" fetchPriority="high" />
-        <div className={styles.wordmark}>
-          <Icon name="book" />
-          <span>Gác Sách</span>
-        </div>
-      </div>
-      <section className={styles.panel} aria-labelledby="login-title">
-        <div className={styles.content}>
-          <h1 id="login-title">Chào mừng<br className={styles.break} /> trở lại.</h1>
-          <p className={styles.intro}>Đăng nhập để mở thư viện và đọc tiếp.</p>
+    <div className={styles.page}>
+      <header className="site-header"><span className="wordmark">Gác Sách</span></header>
+      <main className={styles.layout}>
+        <section aria-labelledby="login-title">
+          <h1 id="login-title" className="section-title">Đăng nhập</h1>
+          <p className={`text-muted ${styles.intro}`}>Dùng tài khoản do quản trị viên cấp.</p>
           <LoginForm next={readerDestination(next)} error={invalid === "1"} />
+        </section>
+        <div className={styles.cover}>
+          <Image src={forest} alt="" fill sizes="(min-width: 721px) 320px, 1px" className={styles.photo} />
         </div>
-      </section>
-    </main>
+      </main>
+    </div>
   );
 }

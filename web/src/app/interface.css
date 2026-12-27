@@ -1,0 +1,133 @@
+:root {
+  --chrome-panel-radius: 22px;
+  --chrome-pill-radius: 999px;
+  --chrome-gutter: clamp(12px, 3vw, 28px);
+  --chrome-width: min(1120px, calc(100% - 2 * var(--chrome-gutter)));
+  --chrome-rim: color-mix(in srgb, var(--line) 86%, var(--foreground));
+  --chrome-tint: color-mix(in srgb, var(--surface) 94%, var(--accent));
+  --chrome-glass: color-mix(in srgb, var(--chrome-tint) 91%, transparent);
+  --chrome-shadow: 0 7px 22px rgb(0 0 0 / .08);
+  --chrome-arrive: cubic-bezier(.23, 1.1, .36, 1);
+  --chrome-leave: cubic-bezier(.24, .7, .4, 1);
+  --app-ambient: radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--accent) 16%, transparent), transparent 75%) top center / 100% 31rem no-repeat;
+}
+
+.app-surface { background-image: var(--app-ambient); }
+
+:is(.site-header, .reader-dock, .focus-controls, .theme-picker-trigger, .reader-settings-popover, [data-slot="sheet-content"]) {
+  background-color: var(--chrome-tint);
+  border: 1px solid var(--chrome-rim);
+  box-shadow: var(--chrome-shadow);
+  text-shadow: none;
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  :is(.site-header, .reader-dock, .focus-controls, .theme-picker-trigger, .reader-settings-popover, [data-slot="sheet-content"]) {
+    background-color: var(--chrome-glass);
+    backdrop-filter: blur(14px) saturate(115%);
+  }
+}
+
+.site-header {
+  width: var(--chrome-width);
+  margin-inline: auto;
+  padding-inline: clamp(12px, 2.4vw, 26px);
+  border-radius: 20px;
+}
+
+.site-header:not(.reader-header) { margin-block-start: 12px; }
+.site-header .wordmark { min-width: 0; }
+
+:is(.primary-button, .chapter-search, [data-slot="input"], [data-slot="native-select"], .theme-picker-trigger, .focus-controls) {
+  border-radius: var(--chrome-pill-radius);
+}
+
+.library-header-actions > a {
+  padding-inline: 9px;
+  border-radius: var(--chrome-pill-radius);
+}
+
+.library-header-actions > a:hover { background: var(--accent-soft); }
+
+.library-page [data-slot="card"] {
+  border-radius: var(--chrome-panel-radius);
+  background-color: var(--chrome-tint);
+}
+
+.library-recent { background-image: linear-gradient(110deg, var(--accent-soft), transparent 75%); }
+
+.reader-chapter-progress {
+  inset-inline: 0;
+  width: calc(var(--chrome-width) - 36px);
+  margin-inline: auto;
+}
+
+.reader-chapter-progress [data-slot="progress-track"] { border-radius: var(--chrome-pill-radius); }
+.reader-audio-dock { border-radius: var(--chrome-panel-radius); }
+
+.reader-audio-dock:has(.player-idle):not(:has(.player-settings[open])) {
+  border-radius: 26px;
+}
+
+.reader-settings-popover { border-radius: var(--chrome-panel-radius); }
+.reader-settings-popover .drawer-header { background-color: var(--chrome-tint); }
+
+[data-slot="sheet-content"] { border-radius: var(--chrome-panel-radius); }
+
+.reader-panel[data-side="right"] {
+  inset: 8px 8px 8px auto;
+  width: calc(100% - 16px);
+  height: auto;
+}
+
+.reader-preferences-sheet[data-side="bottom"] {
+  inset: auto 8px max(8px, env(safe-area-inset-bottom));
+  width: auto;
+}
+
+@media (min-width: 641px) {
+  .reader-preferences-sheet[data-side="bottom"] {
+    inset: 12px 12px 12px auto;
+    width: min(440px, calc(100vw - 24px));
+    height: auto;
+    max-height: calc(100dvh - 24px);
+    border: 1px solid var(--chrome-rim);
+    border-radius: var(--chrome-panel-radius);
+  }
+}
+
+@media (max-width: 640px) {
+  .library-header-actions { gap: 4px; }
+  .library-header-actions > a { padding-inline: 6px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is([data-slot="button"], .theme-picker-trigger) {
+    transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out, translate 150ms var(--chrome-arrive);
+  }
+
+  [data-slot="sheet-content"] {
+    transform-origin: right center;
+    transition: opacity 160ms ease-out, translate 280ms var(--chrome-arrive), scale 280ms var(--chrome-arrive);
+  }
+
+  [data-slot="sheet-content"][data-side="bottom"] { transform-origin: center bottom; }
+
+  [data-slot="sheet-content"]:is([data-starting-style], [data-ending-style]) { scale: .97; }
+
+  [data-slot="sheet-content"][data-ending-style] {
+    transition-duration: 120ms, 160ms, 160ms;
+    transition-timing-function: ease-in, var(--chrome-leave), var(--chrome-leave);
+  }
+
+  .reader-settings-popover:popover-open { animation: settings-open 240ms var(--chrome-arrive) both; }
+}
+
+@keyframes settings-open {
+  from { opacity: 0; transform: translateY(10px) scale(.98); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="sheet-content"]:is([data-starting-style], [data-ending-style]) { translate: none; }
+}

@@ -27,10 +27,9 @@ export function LoginForm({ next, error }: { next: string; error: boolean }) {
           </button>
         </div>
       </div>
-      {error && <p id="login-error" className={styles.error} role="alert">Tên đăng nhập hoặc mật khẩu không đúng.</p>}
-      <button type="submit" className={styles.submit} disabled={pending}>
+      {error && <p id="login-error" className={`error-message ${styles.error}`} role="alert">Tên đăng nhập hoặc mật khẩu không đúng.</p>}
+      <button type="submit" className={`primary-button ${styles.submit}`} disabled={pending}>
         {pending ? "Đang đăng nhập…" : "Đăng nhập"}
-        <Icon name="right" />
       </button>
     </form>
   );

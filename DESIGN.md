@@ -48,9 +48,13 @@ Georgia dành cho thương hiệu, tiêu đề sách và trang. Arial cho nội 
 Header 64px; Reader ghim player ngay dưới header, thu thành một hàng khi chưa phát. Thư viện dùng lưới bìa trên desktop, hàng sách trên mobile và khối Đọc tiếp có tên chương. Chi tiết sách đặt Đọc tiếp trước mục lục. Mobile gộp cài đặt về một cột, có thanh hành động ở cạnh dưới. Mục lục dùng native dialog, tìm tên chương không phân biệt dấu. Chế độ tập trung ẩn giao diện nhưng giữ audio node, có nút thoát/dừng riêng. Thanh tiến độ chương ở cạnh trên; thời gian đọc chữ ước lượng 200 từ/phút.
 
 ## Components
+Thanh điều hướng, trình nghe, bảng tùy chỉnh và bảng mục lục dùng nền kính pha từ màu của theme đang chọn. Nút chính và nút gọn có dáng viên thuốc. Bảng bo 22px với viền rõ để đọc được cả trên nền phong cảnh. Thư viện, trang sách, tài khoản, đăng nhập và trang offline dùng cùng ngôn ngữ điều khiển. Vùng văn bản trong Reader tiếp tục dùng màu nền và kiểu chữ của theme đọc.
+
 Nút chính xanh rêu, focus có outline. Panel một border, không lồng card. Giọng đọc dùng details/summary; mobile mở phần điều chỉnh thành sheet. Nút Aa mở native popover cho chữ, theme và âm nền. Giữ audio controls để tua và tạm dừng. Tùy chỉnh đồng bộ từng trường qua API, có queue localStorage khi offline; trạng thái phát/tập trung không đồng bộ. Phím F/T/D và ←/→ chỉ hoạt động ngoài vùng điều khiển/nhập liệu. Loading, lỗi và empty state dùng cùng palette.
 
 ## Motion
+Bảng điều khiển xuất hiện bằng chuyển động tịnh tiến, co giãn nhẹ và tăng độ đục. Thoát nhanh hơn lúc mở. Ở chế độ giảm chuyển động, bảng đi thẳng vào vị trí cuối và giữ nguyên điều hướng bằng bàn phím.
+
 Transition 180ms cho trạng thái điều khiển. Một lá rơi CSS mỗi 12–25 giây, kéo dài 10 giây, ở mép màn hình và không nhận tương tác. Tắt trên reduced motion, tạm dừng khi tab ẩn. Âm nền mặc định tắt, gain 0–30%; duck xuống 30% trong 250ms và phục hồi trong 800ms. Không thêm thư viện motion hoặc tải âm thanh ngoài.
 
 ## Điều hướng và dữ liệu offline
