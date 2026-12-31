@@ -61,20 +61,6 @@ impl Chapter {
         }
         Self { title, pages }
     }
-
-    pub fn from_plain_text(title: &str, text: &str) -> Self {
-        let blocks = text
-            .replace("\r\n", "\n")
-            .split("\n\n")
-            .map(normalize_inline)
-            .filter(|text| !text.is_empty())
-            .map(|text| Block {
-                heading: false,
-                text,
-            })
-            .collect();
-        Self::new(normalize_inline(title), blocks)
-    }
 }
 
 pub fn open_file(path: &Path) -> Result<Book, String> {
@@ -419,7 +405,7 @@ fn split_long(text: String) -> Vec<String> {
 }
 
 /// NFC keeps Vietnamese letters as single glyphs even when the source is decomposed.
-pub fn normalize_inline(value: &str) -> String {
+fn normalize_inline(value: &str) -> String {
     let value: String = value.nfc().collect();
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -521,7 +507,13 @@ mod tests {
     #[test]
     fn splits_large_chapters_without_losing_text() {
         let source = "đoạn văn ".repeat(40_000);
-        let chapter = Chapter::from_plain_text("Dài", &source);
+        let chapter = Chapter::new(
+            "Dài".into(),
+            vec![Block {
+                heading: false,
+                text: source.trim().into(),
+            }],
+        );
         assert!(chapter.pages.len() > 1);
         assert_eq!(texts(&chapter).join(" "), source.trim());
     }

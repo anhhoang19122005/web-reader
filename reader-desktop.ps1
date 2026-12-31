@@ -14,7 +14,7 @@ function Install-DesktopDependency([string]$Id, [string[]]$Options = @()) {
     if ($LASTEXITCODE -ne 0) { throw "WinGet could not install $Id (exit $LASTEXITCODE)." }
 }
 
-# reader.ps1 needs PowerShell 7 and hands over the API token through this process.
+# reader.ps1 needs PowerShell 7 and hands over the web session through this process.
 if (-not $BuildOnly -and $PSVersionTable.PSVersion.Major -lt 7) {
     $pwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
     $existingPwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
@@ -92,11 +92,11 @@ if (-not (Test-Path -LiteralPath $app)) { throw 'Reader Desktop executable was n
 Write-Host "Reader Desktop: $app"
 if ($BuildOnly) { return }
 
-# The API is optional: local EPUB files must open even when MongoDB is unreachable.
-$apiVariables = 'READER_DESKTOP_API_ENDPOINT', 'READER_DESKTOP_API_TOKEN'
-$apiVariables | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+# The web reader is optional: local EPUB files must open even when MongoDB is unreachable.
+$webVariables = 'READER_DESKTOP_WEB_ORIGIN', 'READER_DESKTOP_SESSION'
+$webVariables | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
 try { & (Join-Path $PSScriptRoot 'reader.ps1') -Desktop } catch {
-    Write-Warning "Reader API is unavailable; opening for local EPUB files only. $($_.Exception.Message)"
+    Write-Warning "The web reader is unavailable; opening the offline EPUB reader. $($_.Exception.Message)"
 }
 Start-Process -FilePath $app
-$apiVariables | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+$webVariables | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }

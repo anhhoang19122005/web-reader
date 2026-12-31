@@ -1,4 +1,4 @@
-//! Native egui interface: library, chapter list and reading view.
+//! Offline EPUB reader, used when the web reader cannot start.
 
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -16,14 +16,11 @@ use eframe::egui::{
     epaint::text::{Fonts, Galley, LayoutJob, TextWrapping},
     pos2, vec2, Align, CentralPanel, Color32, Context, CornerRadius, FontData, FontDefinitions,
     FontFamily, FontId, Frame, Id, Key, Label, Layout, Margin, Rect, Response, RichText,
-    ScrollArea, Sense, SidePanel, Spinner, Stroke, StrokeKind, TextEdit, TextStyle,
-    TopBottomPanel, Ui, UiBuilder, WidgetInfo, WidgetType,
+    ScrollArea, Sense, SidePanel, Spinner, Stroke, StrokeKind, TextStyle, TopBottomPanel, Ui,
+    UiBuilder, WidgetInfo, WidgetType,
 };
 
-use crate::{
-    epub::{self, Book, Chapter},
-    remote::{self, BookDetail, BookSummary, Client, Launch, RemoteError},
-};
+use crate::epub::{self, Book, Chapter};
 
 const MIN_FONT: f32 = 14.0;
 const MAX_FONT: f32 = 36.0;
@@ -47,25 +44,16 @@ const CONTROL_RADIUS: CornerRadius = CornerRadius::same(8);
 /// Seconds; matches the 180 ms control transition in DESIGN.md.
 const MOTION: f32 = 0.18;
 const MENU_HINT: &str =
-    "Chạy Reader menu và chọn mục 8. Menu sẽ khởi động API trên máy này rồi mở ứng dụng đã kết nối sẵn.";
+    "Thư viện, nghe chương và các tính năng khác cần Reader chạy trên máy này. Hãy mở lại bằng mục 8 trong Reader menu.";
 
 pub struct ReaderApp {
-    sender: Sender<Message>,
-    receiver: Receiver<Message>,
+    /// Finished file picks; `None` means the picker was cancelled.
+    sender: Sender<Picked>,
+    receiver: Receiver<Picked>,
     local: Vec<Arc<Book>>,
     local_busy: bool,
-    launch: Launch,
-    endpoint: String,
-    show_connection: bool,
-    connection_error: Option<String>,
-    session: Option<Session>,
-    /// Results whose token no longer matches were cancelled and are dropped.
-    remote_job: Option<(u64, RemoteJob)>,
-    /// Remote book being opened; only meaningful while a reading job runs.
-    opening: Option<String>,
-    next_token: u64,
     reading: Option<Reading>,
-    last_read: Option<LastRead>,
+    last_read: Option<usize>,
     show_chapters: bool,
     error: Option<String>,
     font_size: f32,
@@ -73,31 +61,13 @@ pub struct ReaderApp {
     shown_at: f64,
 }
 
-struct Session {
-    client: Client,
-    books: Vec<BookSummary>,
-}
-
-#[derive(PartialEq)]
-enum LastRead {
-    Local(usize),
-    Remote(String),
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum RemoteJob {
-    Connect,
-    Reading,
-}
+type Picked = Result<Option<Book>, String>;
 
 struct Reading {
-    source: Source,
-    title: String,
-    author: String,
-    chapters: Vec<String>,
+    book: Arc<Book>,
     current: usize,
     page: usize,
-    content: Option<Arc<Chapter>>,
+    content: Arc<Chapter>,
     /// Scroll offset to apply on the next frame.
     jump: Option<f32>,
     /// Scroll offset that keyboard scrolling is easing towards.
@@ -109,31 +79,9 @@ struct Reading {
     view_height: f32,
 }
 
-enum Source {
-    Local(Arc<Book>),
-    Remote { book: String, chapters: Vec<String> },
-}
-
-struct Message {
-    token: Option<u64>,
-    event: Event,
-}
-
-enum Event {
-    /// `None` means the file picker was cancelled.
-    Local(Result<Option<Book>, String>),
-    Connected(Client, Vec<BookSummary>),
-    Book(BookDetail, Option<String>),
-    Chapter(Chapter),
-    RemoteFailed(RemoteError),
-}
-
 enum Action {
     OpenFile,
     OpenLocal(usize),
-    OpenRemote(usize),
-    Connect,
-    CancelRemote,
     Home,
     Go {
         chapter: usize,
@@ -150,16 +98,13 @@ enum Tone {
 }
 
 impl Reading {
-    fn new(source: Source, title: String, author: String, chapters: Vec<String>) -> Self {
+    fn new(book: Arc<Book>) -> Self {
         Self {
-            source,
-            title,
-            author,
-            chapters,
+            content: book.chapters[0].clone(),
+            book,
             current: 0,
             page: 0,
-            content: None,
-            jump: None,
+            jump: Some(0.0),
             glide: None,
             fresh: true,
             follow_list: true,
@@ -171,17 +116,17 @@ impl Reading {
 
     fn set_content(&mut self, content: Arc<Chapter>) {
         self.page = self.page.min(content.pages.len() - 1);
-        self.content = Some(content);
+        self.content = content;
         self.jump = Some(0.0);
         self.glide = None;
         self.fresh = true;
     }
 
     fn previous(&self) -> Option<Action> {
-        let (chapter, page) = if self.content.is_some() && self.page > 0 {
+        let (chapter, page) = if self.page > 0 {
             (self.current, self.page - 1)
         } else {
-            // Clamped to the last page once the chapter is loaded.
+            // Clamped to the last page by `set_content`.
             (self.current.checked_sub(1)?, usize::MAX)
         };
         Some(Action::Go {
@@ -192,13 +137,9 @@ impl Reading {
     }
 
     fn next(&self) -> Option<Action> {
-        let pages = self
-            .content
-            .as_ref()
-            .map_or(1, |chapter| chapter.pages.len());
-        let (chapter, page) = if self.page.saturating_add(1) < pages {
+        let (chapter, page) = if self.page + 1 < self.content.pages.len() {
             (self.current, self.page + 1)
-        } else if self.current + 1 < self.chapters.len() {
+        } else if self.current + 1 < self.book.chapters.len() {
             (self.current + 1, 0)
         } else {
             return None;
@@ -241,115 +182,32 @@ impl Reading {
 }
 
 impl ReaderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, launch: Result<Launch, String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure(&cc.egui_ctx);
         let (sender, receiver) = channel();
-        let (launch, connection_error) = match launch {
-            Ok(launch) => (launch, None),
-            Err(message) => (Launch::default(), Some(message)),
-        };
-        let endpoint = launch
-            .endpoint()
-            .map_or(remote::DEFAULT_ENDPOINT.to_owned(), |url| url.to_string());
-        let configured = launch.endpoint().is_some();
-        let mut app = Self {
+        Self {
             sender,
             receiver,
             local: Vec::new(),
             local_busy: false,
-            launch,
-            endpoint,
-            show_connection: false,
-            connection_error,
-            session: None,
-            remote_job: None,
-            opening: None,
-            next_token: 0,
             reading: None,
             last_read: None,
             show_chapters: true,
             error: None,
             font_size: 20.0,
             shown_at: 0.0,
-        };
-        if configured {
-            app.connect(&cc.egui_ctx);
-        }
-        app
-    }
-
-    fn spawn(
-        &self,
-        ctx: &Context,
-        token: Option<u64>,
-        on_panic: Event,
-        job: impl FnOnce() -> Event + Send + 'static,
-    ) {
-        let sender = self.sender.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let event = catch_unwind(AssertUnwindSafe(job)).unwrap_or(on_panic);
-            let _ = sender.send(Message { token, event });
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_remote(
-        &mut self,
-        ctx: &Context,
-        kind: RemoteJob,
-        job: impl FnOnce() -> Result<Event, RemoteError> + Send + 'static,
-    ) {
-        self.next_token += 1;
-        self.remote_job = Some((self.next_token, kind));
-        self.error = None;
-        self.spawn(
-            ctx,
-            Some(self.next_token),
-            Event::RemoteFailed("Không xử lý được dữ liệu từ Reader API.".into()),
-            move || job().unwrap_or_else(Event::RemoteFailed),
-        );
-    }
-
-    fn cancel_remote_reading(&mut self) {
-        if matches!(self.remote_job, Some((_, RemoteJob::Reading))) {
-            self.remote_job = None;
         }
     }
 
-    fn handle(&mut self, ctx: &Context, message: Message) {
-        let mut job = None;
-        if let Some(token) = message.token {
-            if self.remote_job.map(|(current, _)| current) != Some(token) {
-                return;
-            }
-            job = self.remote_job.take().map(|(_, kind)| kind);
-        } else {
-            self.local_busy = false;
-        }
-        match message.event {
-            Event::Local(Ok(None)) => {}
-            Event::Local(Ok(Some(book))) => {
+    fn handle(&mut self, ctx: &Context, picked: Picked) {
+        self.local_busy = false;
+        match picked {
+            Ok(None) => {}
+            Ok(Some(book)) => {
                 self.local.push(Arc::new(book));
                 self.open_local(ctx, self.local.len() - 1);
             }
-            Event::Local(Err(message)) => self.error = Some(message),
-            Event::Connected(client, books) => {
-                self.connection_error = None;
-                self.show_connection = false;
-                self.session = Some(Session { client, books });
-            }
-            Event::Book(detail, preferred) => self.open_remote(ctx, detail, preferred),
-            Event::Chapter(chapter) => {
-                if let Some(reading) = &mut self.reading {
-                    reading.set_content(Arc::new(chapter));
-                }
-            }
-            // Connection problems stay beside the connection controls, away from reading.
-            Event::RemoteFailed(error) if job == Some(RemoteJob::Connect) => {
-                self.connection_error = Some(error.message);
-            }
-            Event::RemoteFailed(error) => self.error = Some(error.message),
+            Err(message) => self.error = Some(message),
         }
     }
 
@@ -357,23 +215,7 @@ impl ReaderApp {
         match action {
             Action::OpenFile => self.pick_file(ctx),
             Action::OpenLocal(index) => self.open_local(ctx, index),
-            Action::OpenRemote(index) => {
-                let Some(session) = &self.session else { return };
-                let Some(book) = session.books.get(index) else {
-                    return;
-                };
-                let client = session.client.clone();
-                let id = book.id.clone();
-                let preferred = book.continue_chapter_id.clone();
-                self.opening = Some(id.clone());
-                self.spawn_remote(ctx, RemoteJob::Reading, move || {
-                    Ok(Event::Book(client.book(&id)?, preferred))
-                });
-            }
-            Action::Connect => self.connect(ctx),
-            Action::CancelRemote => self.remote_job = None,
             Action::Home => {
-                self.cancel_remote_reading();
                 self.reading = None;
                 self.error = None;
                 self.shown_at = ctx.input(|input| input.time);
@@ -382,7 +224,7 @@ impl ReaderApp {
                 chapter,
                 page,
                 follow,
-            } => self.go(ctx, chapter, page, follow),
+            } => self.go(chapter, page, follow),
             Action::Font(delta) => {
                 let size = (self.font_size + delta).clamp(MIN_FONT, MAX_FONT);
                 if let Some(reading) = &mut self.reading {
@@ -401,13 +243,20 @@ impl ReaderApp {
         }
         self.local_busy = true;
         self.error = None;
-        let on_panic = Event::Local(Err("Không xử lý được tệp EPUB này.".into()));
-        self.spawn(ctx, None, on_panic, || {
-            let path = rfd::FileDialog::new()
-                .set_title("Mở sách EPUB")
-                .add_filter("Sách EPUB", &["epub"])
-                .pick_file();
-            Event::Local(path.map(|path| epub::open_file(&path)).transpose())
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let picked = catch_unwind(AssertUnwindSafe(|| {
+                rfd::FileDialog::new()
+                    .set_title("Mở sách EPUB")
+                    .add_filter("Sách EPUB", &["epub"])
+                    .pick_file()
+                    .map(|path| epub::open_file(&path))
+                    .transpose()
+            }))
+            .unwrap_or_else(|_| Err("Không xử lý được tệp EPUB này.".into()));
+            let _ = sender.send(picked);
+            ctx.request_repaint();
         });
     }
 
@@ -415,118 +264,22 @@ impl ReaderApp {
         let Some(book) = self.local.get(index).cloned() else {
             return;
         };
-        self.cancel_remote_reading();
-        let chapters = book
-            .chapters
-            .iter()
-            .map(|chapter| chapter.title.clone())
-            .collect();
-        self.last_read = Some(LastRead::Local(index));
-        self.reading = Some(Reading::new(
-            Source::Local(book.clone()),
-            book.title.clone(),
-            book.author.clone(),
-            chapters,
-        ));
-        self.go(ctx, 0, 0, true);
+        self.last_read = Some(index);
+        self.reading = Some(Reading::new(book));
+        ctx.request_repaint();
     }
 
-    fn open_remote(&mut self, ctx: &Context, detail: BookDetail, preferred: Option<String>) {
-        let mut chapters = detail.chapters.unwrap_or_default();
-        if chapters.is_empty() {
-            self.error = Some("Sách này chưa có chương để đọc.".into());
-            return;
-        }
-        chapters.sort_by_key(|chapter| chapter.chapter_number);
-        let start = preferred
-            .and_then(|id| chapters.iter().position(|chapter| chapter.id == id))
-            .unwrap_or(0);
-        let (ids, titles) = chapters
-            .into_iter()
-            .map(|chapter| (chapter.id, epub::normalize_inline(&chapter.title)))
-            .unzip();
-        self.last_read = Some(LastRead::Remote(detail.id.clone()));
-        self.reading = Some(Reading::new(
-            Source::Remote {
-                book: detail.id,
-                chapters: ids,
-            },
-            epub::normalize_inline(&detail.title),
-            epub::normalize_inline(&detail.author),
-            titles,
-        ));
-        self.go(ctx, start, 0, true);
-    }
-
-    fn go(&mut self, ctx: &Context, chapter: usize, page: usize, follow: bool) {
-        // One chapter request at a time; navigation is disabled while it runs.
-        if matches!(self.remote_job, Some((_, RemoteJob::Reading))) {
-            return;
-        }
+    fn go(&mut self, chapter: usize, page: usize, follow: bool) {
         let Some(reading) = &mut self.reading else {
             return;
         };
-        if chapter >= reading.chapters.len() {
+        let Some(content) = reading.book.chapters.get(chapter).cloned() else {
             return;
-        }
-        reading.follow_list |= follow;
-        reading.page = page;
-        if reading.current == chapter {
-            if let Some(content) = reading.content.clone() {
-                reading.set_content(content);
-                return;
-            }
-        }
-        reading.current = chapter;
-        reading.content = None;
-        match &reading.source {
-            Source::Local(book) => {
-                let content = book.chapters[chapter].clone();
-                reading.set_content(content);
-            }
-            Source::Remote { book, chapters } => {
-                let Some(session) = &self.session else { return };
-                let client = session.client.clone();
-                let book = book.clone();
-                let id = chapters[chapter].clone();
-                self.spawn_remote(ctx, RemoteJob::Reading, move || {
-                    Ok(Event::Chapter(client.chapter(&book, &id)?))
-                });
-            }
-        }
-    }
-
-    /// Connects to the address in the settings field; on the current address this refreshes.
-    fn connect(&mut self, ctx: &Context) {
-        if self.remote_job.is_some() {
-            return;
-        }
-        let endpoint = match remote::normalize_endpoint(&self.endpoint) {
-            Ok(endpoint) => endpoint,
-            Err(message) => {
-                self.connection_error = Some(message);
-                self.show_connection = true;
-                return;
-            }
         };
-        self.endpoint = endpoint.to_string();
-        self.connection_error = None;
-        let same = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.client.endpoint() == &endpoint);
-        if !same {
-            self.session = None;
-            if matches!(self.last_read, Some(LastRead::Remote(_))) {
-                self.last_read = None;
-            }
-        }
-        let launch = self.launch.clone();
-        self.spawn_remote(ctx, RemoteJob::Connect, move || {
-            let client = Client::new(endpoint, &launch)?;
-            let books = client.books()?;
-            Ok(Event::Connected(client, books))
-        });
+        reading.follow_list |= follow;
+        reading.current = chapter;
+        reading.page = page;
+        reading.set_content(content);
     }
 
     fn shortcuts(&mut self, ctx: &Context) -> Option<Action> {
@@ -610,10 +363,6 @@ impl ReaderApp {
                             ui.set_opacity(opacity);
                             ui.add_space(36.0);
                             self.local_section(ui, action);
-                            ui.add_space(32.0);
-                            ui.separator();
-                            ui.add_space(16.0);
-                            self.remote_section(ui, action);
                             ui.add_space(40.0);
                         });
                     });
@@ -639,8 +388,12 @@ impl ReaderApp {
         if self.local_busy {
             progress(ui, "Đang mở tệp EPUB…");
         } else {
-            ui.colored_label(MUTED, "Mở một tệp EPUB để đọc ngay, không cần Internet.");
+            ui.colored_label(
+                MUTED,
+                "Đang ở chế độ offline. Mở một tệp EPUB để đọc ngay, không cần Internet.",
+            );
         }
+        ui.label(RichText::new(MENU_HINT).size(13.0).color(MUTED));
         if self.local.is_empty() {
             return;
         }
@@ -649,7 +402,7 @@ impl ReaderApp {
         ui.label(section_title("Sách trên máy"));
         ui.add_space(4.0);
         for (index, book) in self.local.iter().enumerate() {
-            let selected = self.last_read == Some(LastRead::Local(index));
+            let selected = self.last_read == Some(index);
             let detail = book_detail(&book.author, &format!("{} chương", book.chapters.len()));
             let state = if selected { "Vừa đọc" } else { "" };
             let id = Id::new(("local-book", index));
@@ -657,115 +410,6 @@ impl ReaderApp {
                 *action = Some(Action::OpenLocal(index));
             }
         }
-    }
-
-    fn remote_section(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
-        let job = self.remote_job.map(|(_, job)| job);
-        let rect = bar(ui, BAR_HEIGHT);
-        side(ui, rect, "title", false).label(section_title("Thư viện Reader"));
-        let mut right = side(ui, rect, "actions", true);
-        if job.is_some() {
-            if button(&mut right, true, "Hủy", Tone::Quiet).clicked() {
-                *action = Some(Action::CancelRemote);
-            }
-        } else {
-            let label = if self.session.is_some() {
-                "Làm mới"
-            } else if self.connection_error.is_some() {
-                "Thử lại"
-            } else {
-                "Kết nối"
-            };
-            if button(&mut right, true, label, Tone::Quiet).clicked() {
-                *action = Some(Action::Connect);
-            }
-        }
-        if button(&mut right, true, "Địa chỉ API", Tone::Quiet).clicked() {
-            self.show_connection = !self.show_connection;
-        }
-
-        match job {
-            Some(RemoteJob::Connect) => progress(ui, "Đang kết nối…"),
-            Some(RemoteJob::Reading) => progress(ui, "Đang mở sách…"),
-            None => {
-                if let Some(error) = &self.connection_error {
-                    ui.colored_label(DANGER, error.as_str());
-                } else if let Some(session) = &self.session {
-                    let status = if session.books.is_empty() {
-                        "Đã kết nối. Thư viện này chưa có sách.".to_owned()
-                    } else {
-                        format!("{} cuốn", session.books.len())
-                    };
-                    ui.colored_label(MUTED, status);
-                } else {
-                    ui.colored_label(MUTED, MENU_HINT);
-                }
-            }
-        }
-
-        let visible = motion(ui, Id::new("connection-settings"), self.show_connection);
-        if visible > 0.0 {
-            ui.scope(|ui| {
-                ui.multiply_opacity(visible);
-                self.connection_settings(ui, job.is_some(), action);
-            });
-        }
-
-        if let Some(session) = &self.session {
-            ui.add_space(8.0);
-            for (index, book) in session.books.iter().enumerate() {
-                let opening =
-                    job == Some(RemoteJob::Reading) && self.opening.as_ref() == Some(&book.id);
-                let last = matches!(&self.last_read, Some(LastRead::Remote(id)) if *id == book.id);
-                let detail = book_detail(
-                    &book.author,
-                    &format!(
-                        "{} chương · đã đọc {:.0}%",
-                        book.chapter_count, book.progress_percent
-                    ),
-                );
-                let state = if opening {
-                    "Đang mở…"
-                } else if last {
-                    "Vừa đọc"
-                } else {
-                    ""
-                };
-                let id = Id::new(("remote-book", book.id.as_str()));
-                let selected = opening || last;
-                if book_row(ui, id, job.is_none(), selected, &book.title, &detail, state) {
-                    *action = Some(Action::OpenRemote(index));
-                }
-            }
-        }
-    }
-
-    fn connection_settings(&mut self, ui: &mut Ui, busy: bool, action: &mut Option<Action>) {
-        ui.add_space(8.0);
-        let label = ui.label("Địa chỉ API trên máy này");
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 180.0).clamp(160.0, 420.0);
-            let response = ui
-                .add_enabled(
-                    !busy,
-                    TextEdit::singleline(&mut self.endpoint)
-                        .hint_text(remote::DEFAULT_ENDPOINT)
-                        .margin(Margin::symmetric(10, 8))
-                        .desired_width(width),
-                )
-                .labelled_by(label.id);
-            let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            if button(ui, !busy, "Dùng địa chỉ này", Tone::Quiet).clicked() || entered {
-                *action = Some(Action::Connect);
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Quyền truy cập từ menu 8 chỉ dùng cho địa chỉ do menu cung cấp. Nếu API chưa chạy, hãy mở lại ứng dụng bằng mục 8.",
-            )
-            .size(13.0)
-            .color(MUTED),
-        );
     }
 
     fn reader_header(&mut self, ctx: &Context, action: &mut Option<Action>) {
@@ -823,11 +467,11 @@ impl ReaderApp {
                     pos2(right.min_rect().left() - 12.0, rect.bottom()),
                 );
                 if middle.width() > 60.0 {
-                    let title = RichText::new(reading.title.as_str())
+                    let title = RichText::new(reading.book.title.as_str())
                         .size(16.0)
                         .family(display())
                         .color(INK);
-                    let hover = book_detail(&reading.title, &reading.author);
+                    let hover = book_detail(&reading.book.title, &reading.book.author);
                     side(ui, middle, "book", false)
                         .put(middle, Label::new(title).truncate())
                         .on_hover_text(hover);
@@ -836,7 +480,6 @@ impl ReaderApp {
     }
 
     fn reader(&mut self, ctx: &Context, action: &mut Option<Action>) {
-        let loading = matches!(self.remote_job, Some((_, RemoteJob::Reading)));
         let font_size = self.font_size;
         let Some(reading) = &mut self.reading else {
             return;
@@ -853,38 +496,29 @@ impl ReaderApp {
                 let rect = bar(ui, BAR_HEIGHT);
                 let previous = reading.previous();
                 let mut left = side(ui, rect, "previous", false);
-                if button(
-                    &mut left,
-                    !loading && previous.is_some(),
-                    "← Trước",
-                    Tone::Quiet,
-                )
-                .on_hover_text("Ctrl+←")
-                .clicked()
+                if button(&mut left, previous.is_some(), "← Trước", Tone::Quiet)
+                    .on_hover_text("Ctrl+←")
+                    .clicked()
                 {
                     *action = previous;
                 }
                 let next = reading.next();
                 let mut right = side(ui, rect, "next", true);
-                if button(
-                    &mut right,
-                    !loading && next.is_some(),
-                    "Tiếp →",
-                    Tone::Primary,
-                )
-                .on_hover_text("Ctrl+→")
-                .clicked()
+                if button(&mut right, next.is_some(), "Tiếp →", Tone::Primary)
+                    .on_hover_text("Ctrl+→")
+                    .clicked()
                 {
                     *action = next;
                 }
 
-                let mut position =
-                    format!("Chương {}/{}", reading.current + 1, reading.chapters.len());
-                if let Some(content) = &reading.content {
-                    if content.pages.len() > 1 {
-                        position +=
-                            &format!(" · Phần {}/{}", reading.page + 1, content.pages.len());
-                    }
+                let mut position = format!(
+                    "Chương {}/{}",
+                    reading.current + 1,
+                    reading.book.chapters.len()
+                );
+                let pages = reading.content.pages.len();
+                if pages > 1 {
+                    position += &format!(" · Phần {}/{pages}", reading.page + 1);
                 }
                 let middle = rect.shrink2(vec2(130.0, 0.0));
                 side(ui, middle, "position", false).put(
@@ -904,31 +538,13 @@ impl ReaderApp {
                         .fill(PAPER)
                         .inner_margin(Margin::symmetric(8, 12)),
                 )
-                .show(ctx, |ui| chapter_list(ui, reading, loading, action));
+                .show(ctx, |ui| chapter_list(ui, reading, action));
         }
 
         CentralPanel::default()
             .frame(Frame::new().fill(SURFACE))
             .show(ctx, |ui| {
-                let Some(content) = reading.content.clone() else {
-                    column(ui, READING_WIDTH, |ui| {
-                        ui.add_space(48.0);
-                        if loading {
-                            progress(ui, "Đang tải chương…");
-                            return;
-                        }
-                        ui.colored_label(MUTED, "Chưa tải được chương này.");
-                        ui.add_space(8.0);
-                        if button(ui, true, "Thử lại", Tone::Primary).clicked() {
-                            *action = Some(Action::Go {
-                                chapter: reading.current,
-                                page: reading.page,
-                                follow: false,
-                            });
-                        }
-                    });
-                    return;
-                };
+                let content = reading.content.clone();
                 let mut area = ScrollArea::vertical()
                     .id_salt("text")
                     .auto_shrink([false, false]);
@@ -980,8 +596,8 @@ impl ReaderApp {
 
 impl eframe::App for ReaderApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        while let Ok(message) = self.receiver.try_recv() {
-            self.handle(ctx, message);
+        while let Ok(picked) = self.receiver.try_recv() {
+            self.handle(ctx, picked);
         }
         if let Some(action) = self.shortcuts(ctx) {
             self.apply(ctx, action);
@@ -1221,12 +837,7 @@ fn book_row(
     clicked
 }
 
-fn chapter_list(
-    ui: &mut Ui,
-    reading: &mut Reading,
-    loading: bool,
-    action: &mut Option<Action>,
-) {
+fn chapter_list(ui: &mut Ui, reading: &mut Reading, action: &mut Option<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         ui.label(section_title("Mục lục").size(17.0));
@@ -1241,19 +852,18 @@ fn chapter_list(
         let offset = reading.current as f32 * row - ui.available_height() / 2.0;
         area = area.vertical_scroll_offset(offset.max(0.0));
     }
-    area.show_rows(ui, CHAPTER_ROW, reading.chapters.len(), |ui, rows| {
+    area.show_rows(ui, CHAPTER_ROW, reading.book.chapters.len(), |ui, rows| {
         for index in rows {
-            let title = reading.chapters[index].as_str();
+            let title = reading.book.chapters[index].title.as_str();
             let selected = index == reading.current;
             let (_, rect) = ui.allocate_space(vec2(ui.available_width(), CHAPTER_ROW));
-            let response = ui.interact(rect, Id::new(("chapter", index)), click_sense(!loading));
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::Button, !loading, selected, title)
-            });
+            let response = ui.interact(rect, Id::new(("chapter", index)), Sense::click());
+            response
+                .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, title));
             if response.gained_focus() {
                 response.scroll_to_me(None);
             }
-            row_background(ui, &response, rect, !loading, selected);
+            row_background(ui, &response, rect, true, selected);
             let inner = rect.shrink2(vec2(14.0, 0.0));
             let color = if selected { MOSS } else { INK };
             let font = FontId::proportional(14.5);

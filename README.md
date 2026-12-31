@@ -44,11 +44,13 @@ Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 
 ### Reader Desktop trên Windows
 
-Mở `reader.cmd` và chọn **8 Desktop**. Đây là ứng dụng Rust native cho Windows x64,
-có thể đọc EPUB trên máy khi offline. Launcher tự bật Go API trên máy (hoặc dùng lại
-API Reader đang chạy) và mở ứng dụng với thư viện đã kết nối, không cần đăng nhập.
-Nếu API không chạy được, ví dụ khi mất mạng, ứng dụng vẫn mở để đọc EPUB. API tiếp tục
-chạy sau khi đóng ứng dụng; dừng bằng `reader.cmd 9`.
+Mở `reader.cmd` và chọn **8 Desktop**. Launcher chạy Go API và web trên máy này rồi mở
+giao diện web trong cửa sổ riêng (WebView2), tự đăng nhập tài khoản `reader`. Web có tính
+năng gì thì ứng dụng có tính năng đó: nghe chương, theme, âm nền, dấu trang, nhập sách...
+
+Nếu API hoặc web không chạy được, ví dụ khi mất mạng, ứng dụng mở trình đọc EPUB offline.
+API và web tiếp tục chạy sau khi đóng ứng dụng; dừng bằng `reader.cmd 9`. Sau khi cập nhật
+code, chọn **9** rồi **8** để nạp bản mới.
 
 Lần build đầu cần Internet, WinGet và quyền cài công cụ C++ nếu máy chưa có.
 Launcher cài Rustup, MSVC và Windows SDK còn thiếu. Có thể build riêng bằng:
@@ -58,7 +60,7 @@ Launcher cài Rustup, MSVC và Windows SDK còn thiếu. Có thể build riêng 
 ```
 
 File chạy nằm tại `desktop\target\x86_64-pc-windows-msvc\release\reader-desktop.exe`.
-Chạy trực tiếp file `.exe` thì chỉ đọc được EPUB trên máy; thư viện Reader cần mở qua mục 8.
+Chạy trực tiếp file `.exe` thì chỉ có trình đọc EPUB offline; giao diện đầy đủ cần mở qua mục 8.
 
 ### Dùng connector Cloudflare Zero Trust đã cài
 
