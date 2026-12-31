@@ -9,7 +9,7 @@
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
 #   .\reader.ps1 -SelfHost -Domain -DomainTunnelName <tên> -Unattended   Khởi động khi đăng nhập Windows bằng tunnel đã chọn
 # READER_DOMAIN_TUNNEL_NAME trong .env giữ tên tunnel cố định khi chạy -SelfHost -Domain.
-#   .\reader.ps1 -Desktop            Chạy API + web trên máy này cho Reader Desktop, không mở tunnel (reader-desktop.ps1 gọi)
+#   .\reader.ps1 -Desktop            Chỉ bật Go API và giọng đọc trên máy cho Reader Desktop (reader-desktop.ps1 gọi)
 #   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
 # Khi mở trực tiếp, chọn giọng local và thiết bị VieNeu trong terminal. Không bấm phím trong 5 giây thì dùng mặc định.
@@ -75,12 +75,11 @@ if ($ZeroTrust) {
 }
 if ($PSBoundParameters.ContainsKey('DomainTunnelName') -and -not $Domain) { throw '-DomainTunnelName cần -Domain.' }
 if ($Desktop -and ($Publish -or $Tunnel -or $SelfHost -or $Restart)) { throw '-Desktop không dùng chung với chế độ khác.' }
-if ($Desktop) { $SelfHost = $true }
 if ($Unattended -and -not $SelfHost) { throw '-Unattended cần chế độ self-host.' }
 
 # Mỗi dòng ghi lại tiến độ theo số bước đã xong để đọc được cùng log của winget, npm và uv.
 $script:step = 0
-$script:stepTotal = if ($ZeroTrust -or $Desktop) { 7 } elseif ($SelfHost) { 8 } elseif ($Publish) { 7 } elseif ($Tunnel) { 6 } else { 5 }
+$script:stepTotal = if ($ZeroTrust) { 7 } elseif ($SelfHost) { 8 } elseif ($Publish) { 7 } elseif ($Tunnel) { 6 } else { 5 }
 $script:stepTimer = [Diagnostics.Stopwatch]::new()
 
 function Write-StepBar([string]$Text, [switch]$Completed) {
@@ -683,7 +682,7 @@ $env:READER_LOCAL_VOICE_IDS = if ($selectedLocalVoices.Count) { $selectedLocalVo
 
 $env:NEXT_PUBLIC_API_BASE_URL = '/api'
 
-if (-not ($Tunnel -or $Publish -or $SelfHost)) {
+if (-not ($Tunnel -or $Publish -or $SelfHost -or $Desktop)) {
     # --- Dev: Go API + Next.js, mỗi cái một cửa sổ (kế thừa biến môi trường ở trên) ---
     $listener = Get-NetTCPConnection -LocalPort 8081 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($listener) {
@@ -738,7 +737,6 @@ if ($Desktop) {
     }
     if ($running) { $Port = @($running)[0].Port; $credentials.apiToken = @($running)[0].Token }
     $env:READER_ACCESS_TOKEN = $credentials.apiToken
-    $env:API_ACCESS_TOKEN = $credentials.apiToken
 }
 $env:PORT = [string]$Port
 $localApiUrl = "http://127.0.0.1:$Port"
@@ -773,6 +771,14 @@ if (-not $healthy) {
     if (-not $healthy) { throw 'API chưa sẵn sàng. Xem .reader-deploy/api.stderr.log.' }
 }
 
+if ($Desktop) {
+    # reader-desktop.ps1 chạy cùng process nên đọc được hai biến này; token không nằm trên dòng lệnh.
+    $env:READER_DESKTOP_API_ENDPOINT = "$localApiUrl/api"
+    $env:READER_DESKTOP_API_TOKEN = $credentials.apiToken
+    Stop-Step
+    return
+}
+
 if ($SelfHost) {
     # --- Web chạy trên máy này: Next.js (mật khẩu như bản Vercel) chuyển /api sang Go API qua localhost,
     # nên chỉ web ra Internet và không tốn quota Vercel. Tunnel giữ nguyên địa chỉ khi build lại web.
@@ -799,8 +805,7 @@ if ($SelfHost) {
             $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -and ($_.CommandLine.Contains('reader-quick-tunnel-config.yml') -or $_.CommandLine.Contains((Join-Path $work 'domain-tunnel.yml')))
         } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
     }
-    # Desktop không đụng tới tunnel đang mở của chế độ khác.
-    $sameMode = if ($ZeroTrust) { $false } elseif ($Desktop) { $true } elseif ($Domain) {
+    $sameMode = if ($ZeroTrust) { $false } elseif ($Domain) {
         $savedName = if ($webState.domainTunnelName) { $webState.domainTunnelName } else { 'novel-reader' }
         $webState.tunnelUrl -eq $domainUrl -and $savedName -eq $DomainTunnelName
     } else { -not $Tailscale -and $webState.tunnelUrl -like '*.trycloudflare.com' }
@@ -816,7 +821,7 @@ if ($SelfHost) {
     $old = if ($webState.webPid) { Get-CimInstance Win32_Process -Filter "ProcessId=$($webState.webPid)" }
     $managedWeb = $old.Name -eq 'node.exe' -and $old.CommandLine -like '*node_modules/next/dist/bin/next start -p 3100 -H 127.0.0.1*'
     $ready = $false
-    if (($Unattended -or $Desktop) -and -not $Restart -and $managedWeb -and $webState.apiPort -eq $Port) {
+    if ($Unattended -and -not $Restart -and $managedWeb -and $webState.apiPort -eq $Port) {
         $listener = Get-NetTCPConnection -LocalPort $webPort -State Listen -ErrorAction SilentlyContinue | Where-Object OwningProcess -eq $old.ProcessId
         if ($listener) {
             try { $ready = (Invoke-WebRequest "$webUrl/login" -TimeoutSec 5).StatusCode -eq 200 } catch {}
@@ -833,12 +838,7 @@ if ($SelfHost) {
         Push-Location $webPath
         try {
             if (-not (Test-Path 'node_modules')) { & $npm install; if ($LASTEXITCODE -ne 0) { throw 'Không cài được dependency cho web.' } }
-            # Desktop mở hằng ngày nên chỉ build lại khi mã nguồn web mới hơn bản build.
-            $build = Get-Item '.next/BUILD_ID' -ErrorAction SilentlyContinue
-            $changed = Get-ChildItem 'src', 'public', 'package-lock.json', 'next.config.ts' -Recurse | Where-Object { $build -and $_.LastWriteTime -gt $build.LastWriteTime } | Select-Object -First 1
-            if (-not $Desktop -or -not $build -or $changed) {
-                & $npm run build; if ($LASTEXITCODE -ne 0) { throw 'Build web thất bại.' }
-            }
+            & $npm run build; if ($LASTEXITCODE -ne 0) { throw 'Build web thất bại.' }
         } finally { Pop-Location }
         # node trực tiếp (không qua npm) để PID lưu lại đúng là process web, dừng được ở lần sau.
         Write-Step 'Chạy web'
@@ -860,14 +860,6 @@ if ($SelfHost) {
         }
     }
     if (-not $ready) { throw 'Web chưa sẵn sàng. Xem .reader-deploy/web.stderr.log.' }
-    if ($Desktop) {
-        # reader-desktop.ps1 chạy cùng process nên đọc được hai biến này; phiên đăng nhập không nằm trên dòng lệnh.
-        $env:READER_DESKTOP_WEB_ORIGIN = $webUrl
-        $login = Invoke-WebRequest "$webUrl/login/session" -Method Post -Headers @{ Origin = $webUrl } -Body @{ username = 'reader'; password = $env:READER_WEB_PASSWORD } -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
-        $env:READER_DESKTOP_SESSION = [regex]::Match([string]$login.Headers['Set-Cookie'], 'gac-sach-session=([^;\s]+)').Groups[1].Value
-        Stop-Step
-        return
-    }
     if ($ZeroTrust) {
         @{ mode = 'ZeroTrust'; apiPort = $Port; webPid = $webPid; publicUrl = $domainUrl; tunnelUrl = $null; tunnelPid = $null } | ConvertTo-Json | Set-Content -LiteralPath $webStatePath -Encoding utf8
         Write-Host "Reader: $domainUrl/library"

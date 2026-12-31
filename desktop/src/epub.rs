@@ -13,24 +13,28 @@ use scraper::{Html, Node};
 use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
+use crate::text::utf16_len;
+
 const MAX_FILE_BYTES: u64 = 50 << 20;
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 const MAX_EXPANDED_BYTES: u64 = 100 << 20;
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
 const MAX_XML_NODES: u32 = 500_000;
-// Bounds how much text the UI lays out at once.
-const PAGE_BYTES: usize = 120_000;
+// Bounds how much text the UI lays out in one piece.
 const BLOCK_BYTES: usize = 20_000;
 
 pub struct Block {
     pub heading: bool,
     pub text: String,
+    /// UTF-16 offset in the chapter's plain text.
+    pub start: usize,
 }
 
 pub struct Chapter {
     pub title: String,
-    /// Always holds at least one page; ordinary chapters have exactly one.
-    pub pages: Vec<Vec<Block>>,
+    /// The plain text as UTF-16, the unit of progress, bookmarks and speech.
+    pub text: Vec<u16>,
+    pub blocks: Vec<Block>,
 }
 
 pub struct Book {
@@ -40,26 +44,49 @@ pub struct Book {
 }
 
 impl Chapter {
-    pub fn new(title: String, blocks: Vec<Block>) -> Self {
-        let mut pages = Vec::new();
-        let mut page = Vec::new();
-        let mut length = 0;
-        for block in blocks {
-            let heading = block.heading;
-            for text in split_long(block.text) {
-                let size = text.len() + 64;
-                if !page.is_empty() && length + size > PAGE_BYTES {
-                    pages.push(std::mem::take(&mut page));
-                    length = 0;
-                }
-                length += size;
-                page.push(Block { heading, text });
-            }
+    /// One block per line; imported text usually repeats the title, which then becomes a heading.
+    pub fn from_plain_text(title: &str, text: &str) -> Self {
+        let title = normalize_inline(title);
+        let mut blocks = Vec::new();
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            let content = line.trim_start();
+            let start = offset + utf16_len(&line[..line.len() - content.len()]);
+            split_long(content.trim_end(), start, &mut blocks);
+            offset += utf16_len(line);
         }
-        if !page.is_empty() || pages.is_empty() {
-            pages.push(page);
+        if let Some(first) = blocks.first_mut() {
+            first.heading = !title.is_empty() && first.text.starts_with(&title);
         }
-        Self { title, pages }
+        Self {
+            title,
+            text: text.encode_utf16().collect(),
+            blocks,
+        }
+    }
+
+    /// The text already opens with its own title.
+    pub fn titled(&self) -> bool {
+        self.blocks.first().is_some_and(|block| block.heading)
+    }
+
+    fn from_paragraphs(title: String, paragraphs: Vec<(bool, String)>) -> Self {
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut text = Vec::new();
+        for (heading, paragraph) in paragraphs {
+            let first = blocks.len();
+            split_long(&paragraph, text.len(), &mut blocks);
+            blocks[first..]
+                .iter_mut()
+                .for_each(|block| block.heading = heading);
+            text.extend(paragraph.encode_utf16());
+            text.push(u16::from(b'\n'));
+        }
+        Self {
+            title,
+            text,
+            blocks,
+        }
     }
 }
 
@@ -256,7 +283,7 @@ fn resolve_path(package_path: &str, href: &str) -> Option<String> {
 
 fn html_chapter(source: &str, number: usize) -> Option<Chapter> {
     let document = Html::parse_document(&close_raw_text_tags(source));
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<(bool, String)> = Vec::new();
     let mut text = String::new();
     let mut in_heading = false;
     // An explicit stack keeps deeply nested documents from overflowing the thread stack.
@@ -300,13 +327,11 @@ fn html_chapter(source: &str, number: usize) -> Option<Chapter> {
     if blocks.is_empty() {
         return None;
     }
-    let title = match blocks.iter().position(|block| block.heading) {
-        // A leading heading is shown as the chapter title, so do not repeat it in the body.
-        Some(0) => blocks.remove(0).text,
-        Some(index) => blocks[index].text.clone(),
+    let title = match blocks.iter().position(|block| block.0) {
+        Some(index) => blocks[index].1.clone(),
         None => format!("Chương {number}"),
     };
-    Some(Chapter::new(title, blocks))
+    Some(Chapter::from_paragraphs(title, blocks))
 }
 
 fn is_block(name: &str) -> bool {
@@ -343,14 +368,11 @@ fn is_block(name: &str) -> bool {
     )
 }
 
-fn flush(text: &mut String, blocks: &mut Vec<Block>, heading: bool) {
+fn flush(text: &mut String, blocks: &mut Vec<(bool, String)>, heading: bool) {
     let value = normalize_inline(text);
     text.clear();
     if !value.is_empty() {
-        blocks.push(Block {
-            heading,
-            text: value,
-        });
+        blocks.push((heading, value));
     }
 }
 
@@ -383,35 +405,36 @@ fn close_raw_text_tags(source: &str) -> String {
     output
 }
 
-fn split_long(text: String) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = text.as_str();
-    while rest.len() > BLOCK_BYTES {
-        let mut cut = BLOCK_BYTES;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
+/// Adds the text as blocks of at most `BLOCK_BYTES`, cut at spaces where possible.
+fn split_long(text: &str, mut start: usize, blocks: &mut Vec<Block>) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = rest.len();
+        if cut > BLOCK_BYTES {
+            cut = BLOCK_BYTES;
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cut = rest[..cut].rfind(' ').map_or(cut, |index| index + 1);
         }
-        cut = rest[..cut]
-            .rfind(' ')
-            .filter(|&index| index > 0)
-            .unwrap_or(cut);
-        parts.push(rest[..cut].to_owned());
-        rest = rest[cut..].trim_start();
+        blocks.push(Block {
+            heading: false,
+            text: rest[..cut].to_owned(),
+            start,
+        });
+        start += utf16_len(&rest[..cut]);
+        rest = &rest[cut..];
     }
-    if !rest.is_empty() {
-        parts.push(rest.to_owned());
-    }
-    parts
 }
 
 /// NFC keeps Vietnamese letters as single glyphs even when the source is decomposed.
-fn normalize_inline(value: &str) -> String {
+pub fn normalize_inline(value: &str) -> String {
     let value: String = value.nfc().collect();
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -435,11 +458,29 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    /// Three chapters, each several screens long.
+    pub fn sample() -> Vec<u8> {
+        let page = |number: usize| {
+            let line = "<p>Đêm ấy mưa rơi trên mái ngói. Hắn đột phá, rồi trời lại nắng.</p>";
+            format!(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chương {number}</h1>{}<p>“Đi thôi,” Lâm Phong nói.</p></body></html>"#,
+                line.repeat(60)
+            )
+        };
+        let pages = [page(1), page(2), page(3)];
+        archive(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/book.opf", PACKAGE),
+            ("OEBPS/cover.xhtml", &pages[0]),
+            ("OEBPS/text/b hai.xhtml", &pages[1]),
+            ("OEBPS/text/a.xhtml", &pages[2]),
+        ])
+    }
+
     fn texts(chapter: &Chapter) -> Vec<&str> {
         chapter
-            .pages
+            .blocks
             .iter()
-            .flatten()
             .map(|block| block.text.as_str())
             .collect()
     }
@@ -469,7 +510,7 @@ mod tests {
         assert_eq!(book.chapters[0].title, "Chương 1 Mở đầu");
         assert_eq!(
             texts(&book.chapters[0]),
-            ["Tiếng Việt", "Đoạn hai", "Đoạn ba"]
+            ["Chương 1 Mở đầu", "Tiếng Việt", "Đoạn hai", "Đoạn ba"]
         );
         assert_eq!(book.chapters[1].title, "Chương 2");
         assert_eq!(texts(&book.chapters[1]), ["Không có tiêu đề."]);
@@ -504,17 +545,34 @@ mod tests {
         assert_eq!(resolve_path("book.opf", "%2e%2e/a.xhtml"), None);
     }
 
+    fn assert_offsets(chapter: &Chapter) {
+        for block in &chapter.blocks {
+            let units: Vec<u16> = block.text.encode_utf16().collect();
+            assert_eq!(chapter.text[block.start..][..units.len()], units);
+        }
+    }
+
     #[test]
-    fn splits_large_chapters_without_losing_text() {
-        let source = "đoạn văn ".repeat(40_000);
-        let chapter = Chapter::new(
-            "Dài".into(),
-            vec![Block {
-                heading: false,
-                text: source.trim().into(),
-            }],
+    fn splits_large_paragraphs_without_losing_text() {
+        let source = "đoạn văn ".repeat(4_000);
+        let chapter = Chapter::from_plain_text("Dài", &source);
+        assert!(chapter.blocks.len() > 1);
+        assert_eq!(texts(&chapter).concat(), source.trim());
+        assert_offsets(&chapter);
+    }
+
+    #[test]
+    fn blocks_keep_plain_text_offsets() {
+        let source = "Chương 1: 😀\r\n  câu hai\r\n\r\nĐoạn  hai\n\n\nBa";
+        let chapter = Chapter::from_plain_text("Chương 1", source);
+        assert_eq!(
+            texts(&chapter),
+            ["Chương 1: 😀", "câu hai", "Đoạn  hai", "Ba"]
         );
-        assert!(chapter.pages.len() > 1);
-        assert_eq!(texts(&chapter).join(" "), source.trim());
+        assert!(chapter.titled());
+        assert_offsets(&chapter);
+
+        let local = vec![(true, "Một".to_owned()), (false, "Hai 😀 ba".to_owned())];
+        assert_offsets(&Chapter::from_paragraphs("Một".into(), local));
     }
 }

@@ -44,13 +44,23 @@ Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 
 ### Reader Desktop trên Windows
 
-Mở `reader.cmd` và chọn **8 Desktop**. Launcher chạy Go API và web trên máy này rồi mở
-giao diện web trong cửa sổ riêng (WebView2), tự đăng nhập tài khoản `reader`. Web có tính
-năng gì thì ứng dụng có tính năng đó: nghe chương, theme, âm nền, dấu trang, nhập sách...
+Mở `reader.cmd` và chọn **8 Desktop**. Đây là ứng dụng Rust native cho Windows x64, giao diện
+vẽ riêng (không nhúng trình duyệt) và có các tính năng của bản web:
 
-Nếu API hoặc web không chạy được, ví dụ khi mất mạng, ứng dụng mở trình đọc EPUB offline.
-API và web tiếp tục chạy sau khi đóng ứng dụng; dừng bằng `reader.cmd 9`. Sau khi cập nhật
-code, chọn **9** rồi **8** để nạp bản mới.
+- Thư viện: nhập nhiều EPUB/PDF bằng nút hoặc kéo thả, tìm, sắp xếp, xóa và hoàn tác, đọc tiếp.
+- Trang đọc: 21 giao diện, 8 phông chữ, cảnh nền động, hiệu ứng đoạn gay cấn và từ thời tiết,
+  âm nền, dấu trang, chế độ tập trung.
+- Nghe chương: tua trong đoạn, tốc độ phát, chữ chạy theo giọng, phân vai nam/nữ theo nhân vật.
+- Tiến độ và tùy chỉnh đồng bộ với web qua cùng tài khoản; 40 chương mở gần nhất đọc được offline.
+- Mở tệp EPUB trên máy mà không thêm vào thư viện (Ctrl+O).
+
+Phím tắt khi đọc: `F` tập trung, `T` mục lục, `D` đổi giao diện, `B` lưu dấu trang, `←`/`→` đổi
+chương, `Ctrl` `+`/`-` đổi cỡ chữ.
+
+Launcher tự bật Go API trên máy (hoặc dùng lại API Reader đang chạy) và mở ứng dụng đã kết nối sẵn.
+Nếu API không chạy được, ví dụ khi mất mạng, ứng dụng vẫn mở để đọc EPUB và chương đã lưu.
+API tiếp tục chạy sau khi đóng ứng dụng; dừng bằng `reader.cmd 9`. Dữ liệu riêng của ứng dụng nằm
+trong `%LOCALAPPDATA%\GacSachReader`.
 
 Lần build đầu cần Internet, WinGet và quyền cài công cụ C++ nếu máy chưa có.
 Launcher cài Rustup, MSVC và Windows SDK còn thiếu. Có thể build riêng bằng:
@@ -60,7 +70,12 @@ Launcher cài Rustup, MSVC và Windows SDK còn thiếu. Có thể build riêng 
 ```
 
 File chạy nằm tại `desktop\target\x86_64-pc-windows-msvc\release\reader-desktop.exe`.
-Chạy trực tiếp file `.exe` thì chỉ có trình đọc EPUB offline; giao diện đầy đủ cần mở qua mục 8.
+Có thể mở thẳng file `.exe` này (Start, launcher khác...): ứng dụng tự nối với API đang chạy, hoặc chạy
+`reader-desktop.ps1` để bật API nếu chưa có. File chép ra ngoài repo chỉ đọc được EPUB và chương đã lưu.
+
+Test: `cargo test` trong `desktop/`. Đặt `READER_DESKTOP_TEST_API` (và `READER_DESKTOP_TEST_TOKEN`) trỏ
+tới một API dùng MongoDB tạm để chạy thêm test luồng nhập, đọc, dấu trang, xóa và tài khoản. Test này
+tạo rồi xóa dữ liệu, nên không dùng với dữ liệu thật.
 
 ### Dùng connector Cloudflare Zero Trust đã cài
 

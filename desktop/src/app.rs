@@ -1,1028 +1,826 @@
-//! Offline EPUB reader, used when the web reader cannot start.
+//! Application state, background jobs and the frame loop. The views live in their own modules.
 
 use std::{
+    collections::HashMap,
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     sync::{
         mpsc::{channel, Receiver, Sender},
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
+    time::Duration,
 };
 
 use eframe::egui::{
-    self,
-    emath::easing::cubic_out,
-    epaint::text::{Fonts, Galley, LayoutJob, TextWrapping},
-    pos2, vec2, Align, CentralPanel, Color32, Context, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, Key, Label, Layout, Margin, Rect, Response, RichText,
-    ScrollArea, Sense, SidePanel, Spinner, Stroke, StrokeKind, TextStyle, TopBottomPanel, Ui,
-    UiBuilder, WidgetInfo, WidgetType,
+    vec2, Align2, Area, CentralPanel, Color32, Context, CornerRadius, FontId, Frame, Id, Key,
+    LayerId, Margin, Order, Stroke, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
 
-use crate::epub::{self, Book, Chapter};
+use crate::{
+    ambient::Ambient,
+    atmosphere::{decode, Atmosphere},
+    epub::Book,
+    library::{BookPage, Library},
+    panels::Panel,
+    prefs::Preferences,
+    reader::Reading,
+    remote::{self, Client, Launch, RemoteError, Voice},
+    store::{self, Progress, Store, ADMIN, GUEST},
+    theme::{self, button, colors, display, icon_button, panel_frame, Icon, Tone},
+    tts::Listening,
+};
 
-const MIN_FONT: f32 = 14.0;
-const MAX_FONT: f32 = 36.0;
-const READING_WIDTH: f32 = 720.0;
-const LIBRARY_WIDTH: f32 = 760.0;
-const CHAPTER_ROW: f32 = 36.0;
-const BOOK_ROW: f32 = 70.0;
-const BAR_HEIGHT: f32 = 40.0;
+/// Same delay as the web reader.
+const SAVE_DELAY: f64 = 0.5;
+const RETRY_DELAY: f64 = 10.0;
+/// The API keeps a deleted book for 30 seconds; stop offering in time.
+const UNDO_SECONDS: f64 = 15.0;
+const MAX_COVER_JOBS: usize = 4;
 
-const PAPER: Color32 = Color32::from_rgb(0xf4, 0xef, 0xe7);
-const SURFACE: Color32 = Color32::from_rgb(0xfb, 0xf8, 0xf2);
-const INK: Color32 = Color32::from_rgb(0x24, 0x2b, 0x24);
-const MUTED: Color32 = Color32::from_rgb(0x59, 0x63, 0x53);
-const LINE: Color32 = Color32::from_rgb(0xd5, 0xd8, 0xc9);
-const HIGHLIGHT: Color32 = Color32::from_rgb(0xe1, 0xe8, 0xd7);
-const MOSS: Color32 = Color32::from_rgb(0x3e, 0x59, 0x3e);
-const MOSS_HOVER: Color32 = Color32::from_rgb(0x4d, 0x6c, 0x4c);
-const DANGER: Color32 = Color32::from_rgb(0x9b, 0x35, 0x28);
-const CONTROL_RADIUS: CornerRadius = CornerRadius::same(8);
-
-/// Seconds; matches the 180 ms control transition in DESIGN.md.
-const MOTION: f32 = 0.18;
-const MENU_HINT: &str =
-    "Thư viện, nghe chương và các tính năng khác cần Reader chạy trên máy này. Hãy mở lại bằng mục 8 trong Reader menu.";
-
-pub struct ReaderApp {
-    /// Finished file picks; `None` means the picker was cancelled.
-    sender: Sender<Picked>,
-    receiver: Receiver<Picked>,
-    local: Vec<Arc<Book>>,
-    local_busy: bool,
-    reading: Option<Reading>,
-    last_read: Option<usize>,
-    show_chapters: bool,
-    error: Option<String>,
-    font_size: f32,
-    /// When the current view appeared, for its fade-in.
-    shown_at: f64,
-}
-
-type Picked = Result<Option<Book>, String>;
-
-struct Reading {
-    book: Arc<Book>,
-    current: usize,
-    page: usize,
-    content: Arc<Chapter>,
-    /// Scroll offset to apply on the next frame.
-    jump: Option<f32>,
-    /// Scroll offset that keyboard scrolling is easing towards.
-    glide: Option<f32>,
-    fresh: bool,
-    follow_list: bool,
-    offset: f32,
-    max_offset: f32,
-    view_height: f32,
-}
-
-enum Action {
-    OpenFile,
-    OpenLocal(usize),
-    Home,
-    Go {
-        chapter: usize,
-        page: usize,
-        follow: bool,
-    },
-    Font(f32),
-}
+type Event = Box<dyn FnOnce(&mut ReaderApp, &Context) + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tone {
-    Primary,
-    Quiet,
+pub enum View {
+    Library,
+    Book,
+    Reader,
+    Offline,
+    Account,
 }
 
-impl Reading {
-    fn new(book: Arc<Book>) -> Self {
-        Self {
-            content: book.chapters[0].clone(),
-            book,
-            current: 0,
-            page: 0,
-            jump: Some(0.0),
-            glide: None,
-            fresh: true,
-            follow_list: true,
-            offset: 0.0,
-            max_offset: 0.0,
-            view_height: 0.0,
-        }
-    }
+pub struct Toast {
+    text: String,
+    error: bool,
+    until: f64,
+    /// Deleted book that can still be restored.
+    pub undo: Option<String>,
+}
 
-    fn set_content(&mut self, content: Arc<Chapter>) {
-        self.page = self.page.min(content.pages.len() - 1);
-        self.content = content;
-        self.jump = Some(0.0);
-        self.glide = None;
-        self.fresh = true;
-    }
+/// Voice settings the web reader also forgets when it closes.
+pub struct Voicing {
+    pub rate: f64,
+    pub pitch: f64,
+    pub volume: f64,
+    pub speed: f64,
+}
 
-    fn previous(&self) -> Option<Action> {
-        let (chapter, page) = if self.page > 0 {
-            (self.current, self.page - 1)
-        } else {
-            // Clamped to the last page by `set_content`.
-            (self.current.checked_sub(1)?, usize::MAX)
-        };
-        Some(Action::Go {
-            chapter,
-            page,
-            follow: true,
-        })
-    }
+pub struct ReaderApp {
+    sender: Sender<Event>,
+    receiver: Receiver<Event>,
+    /// Results of jobs started before the last account change are dropped.
+    generation: u64,
+    root: PathBuf,
+    launch: Launch,
+    launch_error: Option<String>,
+    /// Empty while signed out.
+    pub account: String,
+    pub client: Option<Client>,
+    pub store: Arc<Mutex<Store>>,
+    pub saver: Option<Saver>,
+    retry_at: Option<f64>,
+    focused: bool,
 
-    fn next(&self) -> Option<Action> {
-        let (chapter, page) = if self.page + 1 < self.content.pages.len() {
-            (self.current, self.page + 1)
-        } else if self.current + 1 < self.book.chapters.len() {
-            (self.current + 1, 0)
-        } else {
-            return None;
-        };
-        Some(Action::Go {
-            chapter,
-            page,
-            follow: true,
-        })
-    }
+    pub preferences: Preferences,
+    /// `preferences` as last recorded for syncing.
+    recorded: Preferences,
+    save_at: Option<f64>,
+    saving: bool,
+    applied_theme: String,
 
-    /// Moves one frame closer to the keyboard scroll target.
-    fn advance_glide(&mut self, ctx: &Context) {
-        let Some(target) = self.glide else { return };
-        if self.jump.is_some() {
-            self.glide = None;
-            return;
-        }
-        let (interrupted, elapsed) = ctx.input(|input| {
-            (
-                input.smooth_scroll_delta.y != 0.0 || input.pointer.any_down(),
-                input.stable_dt.min(0.05),
-            )
+    pub view: View,
+    pub shown_at: f64,
+    pub panel: Option<Panel>,
+    pub panel_tab: [usize; 2],
+    pub toast: Option<Toast>,
+    pub atmosphere: Atmosphere,
+    pub ambient: Option<Ambient>,
+    covers: HashMap<String, Option<TextureHandle>>,
+    cover_jobs: usize,
+
+    pub library: Library,
+    pub book: Option<BookPage>,
+    pub local: Vec<Arc<Book>>,
+    pub reading: Option<Reading>,
+    /// Number of chapter requests so far.
+    pub loads: u64,
+    pub focus_mode: bool,
+    pub voices: Vec<Voice>,
+    pub voicing: Voicing,
+    pub listening: Option<Listening>,
+    pub listening_key: String,
+    pub sign_in: SignIn,
+}
+
+#[derive(Default)]
+pub struct SignIn {
+    pub name: String,
+    pub password: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub accounts: Vec<String>,
+}
+
+/// Sends reading progress in the background; anything unsent waits on disk.
+#[derive(Clone)]
+pub struct Saver {
+    store: Arc<Mutex<Store>>,
+    wake: Sender<()>,
+}
+
+fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Saver {
+    fn start(store: Arc<Mutex<Store>>, client: Client) -> Self {
+        let (wake, woken) = channel::<()>();
+        let queue = store.clone();
+        thread::spawn(move || {
+            while woken.recv().is_ok() {
+                let waiting = lock(&queue).state.progress.clone();
+                for (book, progress) in waiting {
+                    match client.save_progress(&book, &progress) {
+                        Err(error) if error.offline => break,
+                        // A rejected position, such as one in a deleted book, never becomes valid.
+                        _ => lock(&queue).confirm_progress(&book, &progress),
+                    }
+                }
+            }
         });
-        if interrupted {
-            self.glide = None;
-            return;
-        }
-        let target = target.clamp(0.0, self.max_offset);
-        let distance = target - self.offset;
-        if distance.abs() <= 1.0 || ctx.style().animation_time == 0.0 {
-            self.jump = Some(target);
-            self.glide = None;
-        } else {
-            let step = distance.abs() * (1.0 - (-18.0 * elapsed).exp());
-            self.jump = Some(self.offset + distance.signum() * step.max(1.0));
-            ctx.request_repaint();
-        }
+        let _ = wake.send(());
+        Self { store, wake }
+    }
+
+    pub fn queue(&self, book: &str, progress: Progress) {
+        lock(&self.store).queue_progress(book, progress);
+        let _ = self.wake.send(());
     }
 }
 
 impl ReaderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Result<Launch, String>) -> Self {
+        theme::setup(&cc.egui_ctx);
+        let (launch, launch_error) = match launch {
+            Ok(launch) => (launch, None),
+            Err(message) => (Launch::default(), Some(message)),
+        };
+        Self::open(&cc.egui_ctx, launch, launch_error, store::root())
+    }
+
+    pub fn open(
+        ctx: &Context,
+        launch: Launch,
+        launch_error: Option<String>,
+        root: PathBuf,
+    ) -> Self {
         let (sender, receiver) = channel();
-        Self {
+        let account = store::last_account(&root);
+        let mut app = Self {
             sender,
             receiver,
-            local: Vec::new(),
-            local_busy: false,
-            reading: None,
-            last_read: None,
-            show_chapters: true,
-            error: None,
-            font_size: 20.0,
+            generation: 0,
+            store: Arc::new(Mutex::new(Store::open(&root, GUEST))),
+            root,
+            launch,
+            launch_error,
+            account: String::new(),
+            client: None,
+            saver: None,
+            retry_at: None,
+            focused: true,
+            preferences: Preferences::default(),
+            recorded: Preferences::default(),
+            save_at: None,
+            saving: false,
+            applied_theme: String::new(),
+            view: View::Library,
             shown_at: 0.0,
-        }
+            panel: None,
+            panel_tab: [0; 2],
+            toast: None,
+            atmosphere: Atmosphere::default(),
+            ambient: None,
+            covers: HashMap::new(),
+            cover_jobs: 0,
+            library: Library::default(),
+            book: None,
+            local: Vec::new(),
+            reading: None,
+            loads: 0,
+            focus_mode: false,
+            voices: Vec::new(),
+            voicing: Voicing {
+                rate: 0.95,
+                pitch: 0.0,
+                volume: 1.0,
+                speed: 1.0,
+            },
+            listening: None,
+            listening_key: String::new(),
+            sign_in: SignIn::default(),
+        };
+        app.open_account(ctx, &account);
+        app
     }
 
-    fn handle(&mut self, ctx: &Context, picked: Picked) {
-        self.local_busy = false;
-        match picked {
-            Ok(None) => {}
-            Ok(Some(book)) => {
-                self.local.push(Arc::new(book));
-                self.open_local(ctx, self.local.len() - 1);
-            }
-            Err(message) => self.error = Some(message),
-        }
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.store)
     }
 
-    fn apply(&mut self, ctx: &Context, action: Action) {
-        match action {
-            Action::OpenFile => self.pick_file(ctx),
-            Action::OpenLocal(index) => self.open_local(ctx, index),
-            Action::Home => {
-                self.reading = None;
-                self.error = None;
-                self.shown_at = ctx.input(|input| input.time);
-            }
-            Action::Go {
-                chapter,
-                page,
-                follow,
-            } => self.go(chapter, page, follow),
-            Action::Font(delta) => {
-                let size = (self.font_size + delta).clamp(MIN_FONT, MAX_FONT);
-                if let Some(reading) = &mut self.reading {
-                    // Text grows roughly in proportion, so stay near the same paragraph.
-                    let ratio = size / self.font_size;
-                    reading.jump = Some(reading.offset * ratio * ratio);
-                }
-                self.font_size = size;
-            }
-        }
-    }
-
-    fn pick_file(&mut self, ctx: &Context) {
-        if self.local_busy {
-            return;
-        }
-        self.local_busy = true;
-        self.error = None;
-        let sender = self.sender.clone();
-        let ctx = ctx.clone();
+    /// Runs `job` on its own thread and `done` with its result on the interface thread.
+    pub fn run<T: Send + 'static>(
+        &self,
+        ctx: &Context,
+        job: impl FnOnce() -> Result<T, RemoteError> + Send + 'static,
+        done: impl FnOnce(&mut Self, &Context, Result<T, RemoteError>) + Send + 'static,
+    ) {
+        let (sender, ctx, generation) = (self.sender.clone(), ctx.clone(), self.generation);
         thread::spawn(move || {
-            let picked = catch_unwind(AssertUnwindSafe(|| {
-                rfd::FileDialog::new()
-                    .set_title("Mở sách EPUB")
-                    .add_filter("Sách EPUB", &["epub"])
-                    .pick_file()
-                    .map(|path| epub::open_file(&path))
-                    .transpose()
-            }))
-            .unwrap_or_else(|_| Err("Không xử lý được tệp EPUB này.".into()));
-            let _ = sender.send(picked);
+            let result = catch_unwind(AssertUnwindSafe(job))
+                .unwrap_or_else(|_| Err("Không xử lý được dữ liệu này.".into()));
+            let event = move |app: &mut Self, ctx: &Context| {
+                if app.generation == generation {
+                    done(app, ctx, result);
+                }
+            };
+            let _ = sender.send(Box::new(event));
             ctx.request_repaint();
         });
     }
 
-    fn open_local(&mut self, ctx: &Context, index: usize) {
-        let Some(book) = self.local.get(index).cloned() else {
-            return;
-        };
-        self.last_read = Some(index);
-        self.reading = Some(Reading::new(book));
-        ctx.request_repaint();
-    }
-
-    fn go(&mut self, chapter: usize, page: usize, follow: bool) {
-        let Some(reading) = &mut self.reading else {
-            return;
-        };
-        let Some(content) = reading.book.chapters.get(chapter).cloned() else {
-            return;
-        };
-        reading.follow_list |= follow;
-        reading.current = chapter;
-        reading.page = page;
-        reading.set_content(content);
-    }
-
-    fn shortcuts(&mut self, ctx: &Context) -> Option<Action> {
-        // Space and arrows belong to the focused widget when there is one.
-        let focused = ctx.memory(|memory| memory.focused().is_some());
-        let reading = &mut self.reading;
-        ctx.input(|input| {
-            let pressed = |key| input.key_pressed(key);
-            if input.modifiers.command {
-                if pressed(Key::O) {
-                    return Some(Action::OpenFile);
-                }
-                let reading = reading.as_ref()?;
-                return if pressed(Key::ArrowLeft) {
-                    reading.previous()
-                } else if pressed(Key::ArrowRight) {
-                    reading.next()
-                } else if pressed(Key::Plus) || pressed(Key::Equals) {
-                    Some(Action::Font(1.0))
-                } else if pressed(Key::Minus) {
-                    Some(Action::Font(-1.0))
-                } else {
-                    None
-                };
-            }
-            let reading = reading.as_mut()?;
-            if pressed(Key::Escape) {
-                return Some(Action::Home);
-            }
-            let page = reading.view_height * 0.9;
-            // Repeated presses add up even while the previous one is still easing.
-            let from = reading.glide.unwrap_or(reading.offset);
-            let target = if pressed(Key::Home) {
-                0.0
-            } else if pressed(Key::End) {
-                reading.max_offset
-            } else if pressed(Key::PageDown)
-                || (!focused && pressed(Key::Space) && !input.modifiers.shift)
-            {
-                from + page
-            } else if pressed(Key::PageUp) || (!focused && pressed(Key::Space)) {
-                from - page
-            } else if !focused && pressed(Key::ArrowDown) {
-                from + 60.0
-            } else if !focused && pressed(Key::ArrowUp) {
-                from - 60.0
-            } else {
-                return None;
-            };
-            reading.glide = Some(target.clamp(0.0, reading.max_offset));
-            None
-        })
-    }
-
-    fn notice(&mut self, ctx: &Context) {
-        let Some(error) = self.error.clone() else {
-            return;
-        };
-        TopBottomPanel::top("notice")
-            .frame(bar_frame(SURFACE))
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(DANGER, error);
-                    if button(ui, true, "Đóng", Tone::Quiet).clicked() {
-                        self.error = None;
-                    }
-                });
-            });
-    }
-
-    fn library(&mut self, ctx: &Context, action: &mut Option<Action>) {
-        let opacity = fade(ctx, self.shown_at);
-        CentralPanel::default()
-            .frame(Frame::new().fill(PAPER))
-            .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("library")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        column(ui, LIBRARY_WIDTH, |ui| {
-                            ui.set_opacity(opacity);
-                            ui.add_space(36.0);
-                            self.local_section(ui, action);
-                            ui.add_space(40.0);
-                        });
-                    });
-            });
-    }
-
-    fn local_section(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
-        let rect = bar(ui, 48.0);
-        side(ui, rect, "brand", false).label(
-            RichText::new("Gác Sách")
-                .size(36.0)
-                .family(display())
-                .color(INK),
-        );
-        let mut right = side(ui, rect, "open", true);
-        if button(&mut right, !self.local_busy, "Mở EPUB…", Tone::Primary)
-            .on_hover_text("Ctrl+O")
-            .clicked()
-        {
-            *action = Some(Action::OpenFile);
+    /// Lets a running job report something before it finishes.
+    pub fn reporter(&self, ctx: &Context) -> impl Fn(Event) + Send + 'static {
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        move |event| {
+            let _ = sender.send(event);
+            ctx.request_repaint();
         }
-        ui.add_space(4.0);
-        if self.local_busy {
-            progress(ui, "Đang mở tệp EPUB…");
-        } else {
-            ui.colored_label(
-                MUTED,
-                "Đang ở chế độ offline. Mở một tệp EPUB để đọc ngay, không cần Internet.",
+    }
+
+    pub fn show(&mut self, ctx: &Context, view: View) {
+        self.view = view;
+        self.panel = None;
+        self.shown_at = ctx.input(|input| input.time);
+        if view != View::Reader {
+            ctx.send_viewport_cmd(ViewportCommand::Title(crate::APP_NAME.into()));
+        }
+    }
+
+    fn client_for(&self, account: &str) -> Result<Client, RemoteError> {
+        let endpoint = match self.launch.endpoint() {
+            Some(endpoint) => endpoint.clone(),
+            None => remote::normalize_endpoint(remote::DEFAULT_ENDPOINT)?,
+        };
+        let folder = if account.is_empty() { GUEST } else { account };
+        let account = if account.is_empty() { ADMIN } else { account };
+        let cache = Store::open(&self.root, folder).cache();
+        Client::new(endpoint, &self.launch, account, cache)
+    }
+
+    /// Switches to another account; an empty name signs out.
+    pub fn open_account(&mut self, ctx: &Context, account: &str) {
+        self.leave_reader();
+        self.store().save();
+        self.generation += 1;
+        store::remember_account(&self.root, account);
+        self.account = account.into();
+        let folder = if account.is_empty() { GUEST } else { account };
+        let store = Store::open(&self.root, folder);
+        self.preferences = Preferences::default();
+        self.preferences.merge(&store.state.preferences);
+        self.preferences.merge(&store.state.pending);
+        self.recorded = self.preferences.clone();
+        self.store = Arc::new(Mutex::new(store));
+        (self.save_at, self.saving, self.retry_at) = (None, false, None);
+        (self.covers, self.cover_jobs) = (HashMap::new(), 0);
+        self.library = Library::default();
+        self.book = None;
+        self.voices = Vec::new();
+        self.sign_in = SignIn::default();
+        self.saver = None;
+        self.show(ctx, View::Library);
+        match self.client_for(account) {
+            Ok(client) => self.client = Some(client),
+            Err(error) => {
+                self.client = None;
+                self.library.error = Some(error.message);
+                return;
+            }
+        }
+        if account.is_empty() {
+            self.show(ctx, View::Account);
+            return;
+        }
+        let client = self.client.clone();
+        self.saver = client.map(|client| Saver::start(self.store.clone(), client));
+        self.connect(ctx);
+    }
+
+    pub fn signed_in(&self) -> bool {
+        !self.account.is_empty()
+    }
+
+    /// Loads everything the account needs, and sends whatever is still waiting.
+    pub fn connect(&mut self, ctx: &Context) {
+        if !self.signed_in() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.retry_at = None;
+        if self.voices.is_empty() {
+            let client = client.clone();
+            self.run(
+                ctx,
+                move || client.voices(),
+                |app, _, result| app.voices = result.unwrap_or_default(),
             );
         }
-        ui.label(RichText::new(MENU_HINT).size(13.0).color(MUTED));
-        if self.local.is_empty() {
+        if self.store().state.pending.is_empty() {
+            self.run(ctx, move || client.preferences(), Self::receive_preferences);
+        } else {
+            self.save_at = Some(0.0);
+        }
+        if let Some(saver) = &self.saver {
+            let _ = saver.wake.send(());
+        }
+        self.refresh_books(ctx);
+    }
+
+    pub fn refresh_books(&mut self, ctx: &Context) {
+        let Some(client) = self.client.clone().filter(|_| self.signed_in()) else {
+            return;
+        };
+        if std::mem::replace(&mut self.library.loading, true) {
+            // The running request may have started before the latest change.
+            self.library.stale = true;
             return;
         }
+        self.run(
+            ctx,
+            move || Ok((client.books()?, client.is_offline())),
+            |app, ctx, result| {
+                app.library.loading = false;
+                let mut retry = true;
+                match result {
+                    Ok((books, offline)) => {
+                        app.library.books = Arc::new(books);
+                        app.library.loaded = true;
+                        app.library.error = None;
+                        app.library.offline = offline;
+                        app.launch_error = None;
+                        retry = offline;
+                    }
+                    Err(error) => {
+                        let message = app.launch_error.clone().unwrap_or(error.message);
+                        app.library.error = Some(message);
+                    }
+                }
+                let now = ctx.input(|input| input.time);
+                app.retry_at = retry.then_some(now + RETRY_DELAY);
+                if std::mem::take(&mut app.library.stale) {
+                    app.refresh_books(ctx);
+                }
+            },
+        );
+    }
 
-        ui.add_space(24.0);
-        ui.label(section_title("Sách trên máy"));
-        ui.add_space(4.0);
-        for (index, book) in self.local.iter().enumerate() {
-            let selected = self.last_read == Some(index);
-            let detail = book_detail(&book.author, &format!("{} chương", book.chapters.len()));
-            let state = if selected { "Vừa đọc" } else { "" };
-            let id = Id::new(("local-book", index));
-            if book_row(ui, id, true, selected, &book.title, &detail, state) {
-                *action = Some(Action::OpenLocal(index));
+    fn receive_preferences(
+        &mut self,
+        _: &Context,
+        result: Result<Option<serde_json::Map<String, serde_json::Value>>, RemoteError>,
+    ) {
+        let mut store = lock(&self.store);
+        match result {
+            Ok(Some(values)) => {
+                self.preferences.merge(&values);
+                // Changes made while the request was running win.
+                self.preferences.merge(&store.state.pending);
+                self.recorded = self.preferences.clone();
+                store.state.preferences = self.preferences.to_map();
+                store.save();
             }
+            Ok(None) => {
+                store.state.pending = self.preferences.to_map();
+                self.save_at = Some(0.0);
+            }
+            Err(_) => {}
         }
     }
 
-    fn reader_header(&mut self, ctx: &Context, action: &mut Option<Action>) {
-        let Some(reading) = &mut self.reading else {
+    /// Records changes at once and sends them after a short pause, only the changed fields.
+    fn sync_preferences(&mut self, ctx: &Context) {
+        let now = ctx.input(|input| input.time);
+        if self.preferences != self.recorded {
+            let changes = self.preferences.changes(&self.recorded);
+            self.recorded = self.preferences.clone();
+            let mut store = lock(&self.store);
+            store.state.preferences = self.preferences.to_map();
+            store.state.pending.extend(changes);
+            self.save_at = Some(now + SAVE_DELAY);
+        }
+        let Some(at) = self.save_at else { return };
+        if now < at {
+            ctx.request_repaint_after(Duration::from_secs_f64(at - now));
+            return;
+        }
+        self.save_at = None;
+        self.store().save();
+        let sent = self.store().state.pending.clone();
+        let client = self.client.clone().filter(|_| self.signed_in());
+        let Some(client) = client.filter(|_| !self.saving && !sent.is_empty()) else {
             return;
         };
-        TopBottomPanel::top("reader-header")
-            .frame(bar_frame(PAPER))
-            .show(ctx, |ui| {
-                let rect = bar(ui, BAR_HEIGHT);
-
-                let mut left = side(ui, rect, "left", false);
-                if button(&mut left, true, "← Thư viện", Tone::Quiet)
-                    .on_hover_text("Esc")
-                    .clicked()
-                {
-                    *action = Some(Action::Home);
+        self.saving = true;
+        let changes = sent.clone();
+        self.run(
+            ctx,
+            move || client.save_preferences(&changes),
+            move |app, ctx, result| {
+                app.saving = false;
+                let now = ctx.input(|input| input.time);
+                if result.is_err_and(|error| error.offline) {
+                    app.save_at = Some(now + RETRY_DELAY);
+                    return;
                 }
-                let (label, hint) = if self.show_chapters {
-                    ("Ẩn mục lục", "Dành thêm chỗ cho trang đọc")
-                } else {
-                    ("Mục lục", "Hiện danh sách chương")
-                };
-                if button(&mut left, true, label, Tone::Quiet)
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    self.show_chapters = !self.show_chapters;
-                    reading.follow_list = true;
+                let mut store = lock(&app.store);
+                store
+                    .state
+                    .pending
+                    .retain(|key, value| sent.get(key) != Some(value));
+                store.save();
+                if !store.state.pending.is_empty() {
+                    app.save_at = Some(now);
                 }
-
-                let mut right = side(ui, rect, "right", true);
-                if button(&mut right, !self.local_busy, "Mở EPUB…", Tone::Quiet)
-                    .on_hover_text("Ctrl+O")
-                    .clicked()
-                {
-                    *action = Some(Action::OpenFile);
-                }
-                if button(&mut right, self.font_size < MAX_FONT, "A+", Tone::Quiet)
-                    .on_hover_text("Tăng cỡ chữ (Ctrl +)")
-                    .clicked()
-                {
-                    *action = Some(Action::Font(1.0));
-                }
-                right.colored_label(MUTED, format!("{:.0}", self.font_size));
-                if button(&mut right, self.font_size > MIN_FONT, "A−", Tone::Quiet)
-                    .on_hover_text("Giảm cỡ chữ (Ctrl −)")
-                    .clicked()
-                {
-                    *action = Some(Action::Font(-1.0));
-                }
-
-                let middle = Rect::from_min_max(
-                    pos2(left.min_rect().right() + 12.0, rect.top()),
-                    pos2(right.min_rect().left() - 12.0, rect.bottom()),
-                );
-                if middle.width() > 60.0 {
-                    let title = RichText::new(reading.book.title.as_str())
-                        .size(16.0)
-                        .family(display())
-                        .color(INK);
-                    let hover = book_detail(&reading.book.title, &reading.book.author);
-                    side(ui, middle, "book", false)
-                        .put(middle, Label::new(title).truncate())
-                        .on_hover_text(hover);
-                }
-            });
+            },
+        );
     }
 
-    fn reader(&mut self, ctx: &Context, action: &mut Option<Action>) {
-        let font_size = self.font_size;
-        let Some(reading) = &mut self.reading else {
-            return;
+    pub fn sync_status(&self) -> &'static str {
+        if !self.signed_in() {
+            "Đăng nhập để đồng bộ tùy chỉnh với tài khoản."
+        } else if self.store().state.pending.is_empty() {
+            "Đã đồng bộ với tài khoản."
+        } else if self.library.offline || self.library.error.is_some() {
+            "Đã lưu trên máy này, sẽ đồng bộ khi có kết nối."
+        } else {
+            "Đang lưu…"
+        }
+    }
+
+    /// Cover of a book, once it has been downloaded.
+    pub fn cover(&mut self, ctx: &Context, book: &str) -> Option<TextureHandle> {
+        if let Some(cover) = self.covers.get(book) {
+            return cover.clone();
+        }
+        let client = self.client.clone()?;
+        if self.cover_jobs < MAX_COVER_JOBS {
+            self.cover_jobs += 1;
+            self.covers.insert(book.into(), None);
+            let (id, name) = (book.to_owned(), format!("cover-{book}"));
+            self.run(
+                ctx,
+                move || Ok(client.cover(&id).ok().and_then(|bytes| decode(&bytes, 480))),
+                move |app, ctx, image| {
+                    app.cover_jobs -= 1;
+                    if let Ok(Some(image)) = image {
+                        let texture = ctx.load_texture(&name, image, TextureOptions::LINEAR);
+                        app.covers.insert(name[6..].into(), Some(texture));
+                    }
+                },
+            );
+        }
+        None
+    }
+
+    pub fn tell(&mut self, ctx: &Context, text: impl Into<String>, undo: Option<String>) {
+        let now = ctx.input(|input| input.time);
+        self.toast = Some(Toast {
+            text: text.into(),
+            error: false,
+            until: now + if undo.is_some() { UNDO_SECONDS } else { 4.0 },
+            undo,
+        });
+    }
+
+    /// Errors stay until they are closed.
+    pub fn fail(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error: true,
+            until: f64::INFINITY,
+            undo: None,
+        });
+    }
+
+    fn toast(&mut self, ctx: &Context) {
+        let now = ctx.input(|input| input.time);
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.toast = None;
+        }
+        let Some(toast) = &self.toast else { return };
+        if toast.until.is_finite() {
+            ctx.request_repaint_after(Duration::from_secs_f64(toast.until - now));
+        }
+        let (mut close, mut undo) = (false, None);
+        let above = if self.view == View::Reader {
+            -110.0
+        } else {
+            -24.0
         };
-        if std::mem::take(&mut reading.fresh) {
-            self.shown_at = ctx.input(|input| input.time);
-        }
-        let opacity = fade(ctx, self.shown_at);
-        reading.advance_glide(ctx);
-
-        TopBottomPanel::bottom("navigation")
-            .frame(bar_frame(PAPER))
+        Area::new(Id::new("toast"))
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, above))
             .show(ctx, |ui| {
-                let rect = bar(ui, BAR_HEIGHT);
-                let previous = reading.previous();
-                let mut left = side(ui, rect, "previous", false);
-                if button(&mut left, previous.is_some(), "← Trước", Tone::Quiet)
-                    .on_hover_text("Ctrl+←")
-                    .clicked()
-                {
-                    *action = previous;
-                }
-                let next = reading.next();
-                let mut right = side(ui, rect, "next", true);
-                if button(&mut right, next.is_some(), "Tiếp →", Tone::Primary)
-                    .on_hover_text("Ctrl+→")
-                    .clicked()
-                {
-                    *action = next;
-                }
-
-                let mut position = format!(
-                    "Chương {}/{}",
-                    reading.current + 1,
-                    reading.book.chapters.len()
-                );
-                let pages = reading.content.pages.len();
-                if pages > 1 {
-                    position += &format!(" · Phần {}/{pages}", reading.page + 1);
-                }
-                let middle = rect.shrink2(vec2(130.0, 0.0));
-                side(ui, middle, "position", false).put(
-                    middle,
-                    Label::new(RichText::new(position).color(MUTED)).truncate(),
-                );
-            });
-
-        if self.show_chapters {
-            // Leaves the text at least 60% of a narrow window.
-            let widest = (ctx.screen_rect().width() * 0.4).clamp(200.0, 440.0);
-            SidePanel::left("chapters")
-                .default_width(272.0)
-                .width_range(180.0..=widest)
-                .frame(
-                    Frame::new()
-                        .fill(PAPER)
-                        .inner_margin(Margin::symmetric(8, 12)),
-                )
-                .show(ctx, |ui| chapter_list(ui, reading, action));
-        }
-
-        CentralPanel::default()
-            .frame(Frame::new().fill(SURFACE))
-            .show(ctx, |ui| {
-                let content = reading.content.clone();
-                let mut area = ScrollArea::vertical()
-                    .id_salt("text")
-                    .auto_shrink([false, false]);
-                if let Some(offset) = reading.jump.take() {
-                    area = area.vertical_scroll_offset(offset);
-                }
-                let output = area.show(ui, |ui| {
-                    column(ui, READING_WIDTH, |ui| {
-                        ui.set_opacity(opacity);
-                        ui.spacing_mut().item_spacing.y = font_size * 0.8;
-                        ui.add_space(36.0);
-                        if reading.page == 0 {
-                            ui.label(
-                                RichText::new(content.title.as_str())
-                                    .size(font_size * 1.7)
-                                    .line_height(Some(font_size * 2.1))
-                                    .family(display())
-                                    .color(INK),
-                            );
-                            ui.add_space(font_size * 0.5);
+                panel_frame().show(ui, |ui| {
+                    ui.set_max_width(520.0);
+                    let color = if toast.error {
+                        colors().danger
+                    } else {
+                        colors().ink
+                    };
+                    let actions = if toast.undo.is_some() { 150.0 } else { 50.0 };
+                    ui.horizontal(|ui| {
+                        ui.scope(|ui| {
+                            ui.set_max_width(520.0 - actions);
+                            ui.colored_label(color, &toast.text);
+                        });
+                        if let Some(book) = &toast.undo {
+                            if button(ui, true, "Hoàn tác", Tone::Primary).clicked() {
+                                undo = Some(book.clone());
+                            }
                         }
-                        for block in &content.pages[reading.page] {
-                            let text = RichText::new(block.text.as_str()).color(INK);
-                            ui.label(if block.heading {
-                                text.size(font_size * 1.25)
-                                    .line_height(Some(font_size * 1.7))
-                                    .family(display())
-                            } else {
-                                text.size(font_size).line_height(Some(font_size * 1.75))
-                            });
-                        }
-                        ui.add_space(64.0);
+                        close = icon_button(ui, true, Icon::Close, "Đóng", Tone::Quiet).clicked();
                     });
                 });
-                reading.offset = output.state.offset.y;
-                reading.view_height = output.inner_rect.height();
-                reading.max_offset = (output.content_size.y - reading.view_height).max(0.0);
-
-                // Position within the current page of text, along the top edge.
-                if reading.max_offset > 0.0 {
-                    let area = ui.max_rect();
-                    let read = (reading.offset / reading.max_offset).clamp(0.0, 1.0);
-                    let line = Rect::from_min_size(area.min, vec2(area.width() * read, 2.0));
-                    ui.painter().rect_filled(line, CornerRadius::ZERO, MOSS);
-                }
             });
+        if let Some(book) = undo {
+            self.toast = None;
+            self.restore_book(ctx, book);
+        } else if close {
+            self.toast = None;
+        }
+    }
+
+    fn update_ambient(&mut self) {
+        let audible = self.view == View::Reader;
+        let speaking = self
+            .listening
+            .as_ref()
+            .is_some_and(|listening| !listening.status().paused);
+        let preferences = &self.preferences;
+        if let Some(ambient) = &mut self.ambient {
+            let volume = if audible {
+                preferences.ambient_volume
+            } else {
+                0.0
+            };
+            ambient.update(&preferences.sound, volume, speaking);
+        }
+    }
+
+    fn handle_files(&mut self, ctx: &Context) {
+        let (hovering, dropped) = ctx.input(|input| {
+            let dropped = input.raw.dropped_files.iter();
+            (
+                !input.raw.hovered_files.is_empty(),
+                dropped
+                    .filter_map(|file| file.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        if !dropped.is_empty() {
+            self.add_uploads(ctx, dropped);
+        }
+        if hovering && self.signed_in() {
+            let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("drop")));
+            let screen = ctx.screen_rect();
+            painter.rect_filled(screen, 0, colors().paper.gamma_multiply(0.92));
+            let stroke = Stroke::new(2.0_f32, colors().accent);
+            let area = screen.shrink(24.0);
+            let radius = CornerRadius::same(22);
+            painter.rect_stroke(area, radius, stroke, eframe::egui::StrokeKind::Inside);
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                "Thả tệp EPUB hoặc PDF để thêm vào thư viện",
+                FontId::new(24.0, display()),
+                colors().ink,
+            );
+        }
+    }
+
+    /// A page without its own panels: one scrolling column on the shared background.
+    pub fn page(&mut self, ctx: &Context, id: &str, add_contents: impl FnOnce(&mut Self, &mut Ui)) {
+        let opacity = theme::fade(ctx, self.shown_at);
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                eframe::egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| add_contents(self, ui));
+            });
+    }
+
+    pub fn frame(&mut self, ctx: &Context) {
+        while let Ok(event) = self.receiver.try_recv() {
+            event(self, ctx);
+        }
+        if self.applied_theme != self.preferences.theme {
+            self.applied_theme.clone_from(&self.preferences.theme);
+            theme::apply(ctx, &self.applied_theme);
+        }
+        let (now, focused) = ctx.input(|input| (input.time, input.focused));
+        let returned = focused && !std::mem::replace(&mut self.focused, focused);
+        let retry = self.retry_at.is_some_and(|at| now >= at);
+        if returned || retry {
+            self.connect(ctx);
+        } else if let Some(at) = self.retry_at {
+            ctx.request_repaint_after(Duration::from_secs_f64(at - now));
+        }
+        self.handle_files(ctx);
+        if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::O)) {
+            self.pick_local(ctx);
+        }
+
+        let reading = self.view == View::Reader;
+        self.atmosphere
+            .background(ctx, &self.preferences, reading, self.focus_mode);
+        match self.view {
+            View::Library => self.library_view(ctx),
+            View::Book => self.book_view(ctx),
+            View::Reader => self.reader_view(ctx),
+            View::Offline => self.offline_view(ctx),
+            View::Account => self.account_view(ctx),
+        }
+        let leaves = self.preferences.leaves && !self.focus_mode;
+        self.atmosphere.overlay(ctx, leaves);
+        self.panels(ctx);
+        self.toast(ctx);
+        self.update_ambient();
+        self.sync_preferences(ctx);
     }
 }
 
 impl eframe::App for ReaderApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        while let Ok(picked) = self.receiver.try_recv() {
-            self.handle(ctx, picked);
-        }
-        if let Some(action) = self.shortcuts(ctx) {
-            self.apply(ctx, action);
-        }
-        let mut action = None;
-        self.reader_header(ctx, &mut action);
-        self.notice(ctx);
-        if self.reading.is_some() {
-            self.reader(ctx, &mut action);
-        } else {
-            self.library(ctx, &mut action);
-        }
-        if let Some(action) = action {
-            self.apply(ctx, action);
-            ctx.request_repaint();
-        }
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // Progress that is not sent before the process ends goes out on the next start.
+        self.leave_reader();
+        self.store().save();
     }
 }
 
-fn display() -> FontFamily {
-    FontFamily::Name("display".into())
-}
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{epub, prefs::THEMES, store::tests::Folder};
+    use eframe::egui::{DroppedFile, Event as Input, Modifiers, Pos2, RawInput, Rect};
+    use std::time::Instant;
 
-fn section_title(text: &str) -> RichText {
-    RichText::new(text).size(20.0).family(display()).color(INK)
-}
-
-fn book_detail(first: &str, second: &str) -> String {
-    match (first.is_empty(), second.is_empty()) {
-        (true, _) => second.to_owned(),
-        (_, true) => first.to_owned(),
-        _ => format!("{first} · {second}"),
+    /// Runs the real interface without a window.
+    pub struct Bench {
+        pub ctx: Context,
+        pub app: ReaderApp,
+        pub folder: Folder,
+        time: f64,
     }
-}
 
-/// Eased 0..1 state for hover, selection and disclosure.
-fn motion(ui: &Ui, id: Id, on: bool) -> f32 {
-    ui.ctx()
-        .animate_bool_with_time_and_easing(id, on, ui.style().animation_time, cubic_out)
-}
-
-/// Opacity of a view that appeared at `since`.
-fn fade(ctx: &Context, since: f64) -> f32 {
-    let duration = ctx.style().animation_time;
-    let elapsed = ctx.input(|input| input.time - since) as f32;
-    if elapsed >= duration {
-        return 1.0;
-    }
-    ctx.request_repaint();
-    cubic_out((elapsed / duration).clamp(0.0, 1.0))
-}
-
-fn bar_frame(fill: Color32) -> Frame {
-    Frame::new()
-        .fill(fill)
-        .inner_margin(Margin::symmetric(16, 8))
-}
-
-/// Reserves a full-width strip whose contents are placed with [`side`].
-fn bar(ui: &mut Ui, height: f32) -> Rect {
-    ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover())
-        .0
-}
-
-/// A row anchored to one edge of `rect` that never changes the parent's layout.
-fn side(ui: &mut Ui, rect: Rect, salt: &str, from_right: bool) -> Ui {
-    let layout = if from_right {
-        Layout::right_to_left(Align::Center)
-    } else {
-        Layout::left_to_right(Align::Center)
-    };
-    ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout))
-}
-
-/// Centres content in a column that shrinks with the window.
-fn column(ui: &mut Ui, max_width: f32, add_contents: impl FnOnce(&mut Ui)) {
-    let width = (ui.available_width() - 48.0).clamp(120.0, max_width);
-    let margin = ((ui.available_width() - width) / 2.0).max(0.0);
-    ui.horizontal_top(|ui| {
-        let spacing = ui.spacing().item_spacing.x;
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(margin);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            ui.set_width(width);
-            add_contents(ui);
-        });
-    });
-}
-
-fn progress(ui: &mut Ui, text: &str) {
-    ui.horizontal(|ui| {
-        if ui.style().animation_time > 0.0 {
-            ui.add(Spinner::new().size(14.0).color(MOSS));
-        }
-        ui.colored_label(MUTED, text);
-    });
-}
-
-fn click_sense(enabled: bool) -> Sense {
-    if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    }
-}
-
-fn button(ui: &mut Ui, enabled: bool, label: &str, tone: Tone) -> Response {
-    let font = TextStyle::Button.resolve(ui.style());
-    let (padding, height) = match tone {
-        Tone::Primary => (18.0, 38.0),
-        Tone::Quiet => (10.0, 34.0),
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let size = vec2(galley.size().x + 2.0 * padding, height);
-    let (rect, response) = ui.allocate_exact_size(size, click_sense(enabled));
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
-
-    let hover = motion(
-        ui,
-        response.id.with("hover"),
-        enabled && (response.hovered() || response.has_focus()),
-    );
-    let (mut fill, mut text) = match tone {
-        Tone::Primary => (MOSS.lerp_to_gamma(MOSS_HOVER, hover), SURFACE),
-        Tone::Quiet => (HIGHLIGHT.gamma_multiply(hover), INK),
-    };
-    if response.is_pointer_button_down_on() {
-        fill = match tone {
-            Tone::Primary => MOSS,
-            Tone::Quiet => LINE,
-        };
-    }
-    if !enabled {
-        fill = fill.gamma_multiply(0.45);
-        text = text.gamma_multiply(if tone == Tone::Primary { 0.9 } else { 0.45 });
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, CONTROL_RADIUS, fill);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, text);
-    focus_ring(ui, &response, rect);
-    response
-}
-
-fn focus_ring(ui: &Ui, response: &Response, rect: Rect) {
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(1.0),
-            CONTROL_RADIUS,
-            Stroke::new(2.0_f32, MOSS),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-/// Shared look of book and chapter rows; the marker keeps selection from relying on tint alone.
-fn row_background(ui: &Ui, response: &Response, rect: Rect, enabled: bool, selected: bool) {
-    let hover = motion(
-        ui,
-        response.id.with("hover"),
-        enabled && (response.hovered() || response.has_focus()),
-    );
-    let chosen = motion(ui, response.id.with("selected"), selected);
-    ui.painter().rect_filled(
-        rect,
-        CONTROL_RADIUS,
-        HIGHLIGHT.gamma_multiply((hover * 0.6).max(chosen)),
-    );
-    if chosen > 0.0 {
-        let marker = Rect::from_center_size(
-            pos2(rect.left() + 4.0, rect.center().y),
-            vec2(3.0, rect.height() * 0.5 * chosen),
-        );
-        ui.painter()
-            .rect_filled(marker, CornerRadius::same(2), MOSS);
-    }
-    focus_ring(ui, response, rect.shrink(1.0));
-}
-
-fn single_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
-    ui.fonts(|fonts| fonts.layout_job(job))
-}
-
-fn book_row(
-    ui: &mut Ui,
-    id: Id,
-    enabled: bool,
-    selected: bool,
-    title: &str,
-    detail: &str,
-    state: &str,
-) -> bool {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), BOOK_ROW));
-    let response = ui.interact(rect, id, click_sense(enabled));
-    response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Button,
-            enabled,
-            selected,
-            format!("{title}, {detail}"),
-        )
-    });
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-    let clicked = response.clicked();
-    if !ui.is_rect_visible(rect) {
-        return clicked;
-    }
-    row_background(ui, &response, rect, enabled, selected);
-
-    let inner = rect.shrink2(vec2(18.0, 0.0));
-    let state = single_line(ui, state, FontId::proportional(13.0), MOSS, 100.0);
-    let width = inner.width() - state.size().x - 16.0;
-    let title_line = single_line(ui, title, FontId::new(18.0, display()), INK, width);
-    let detail_line = single_line(ui, detail, FontId::proportional(13.5), MUTED, width);
-    let shortened = title_line.elided;
-
-    let gap = 4.0;
-    let top = rect.center().y - (title_line.size().y + gap + detail_line.size().y) / 2.0;
-    let detail_top = top + title_line.size().y + gap;
-    let state_at = pos2(
-        inner.right() - state.size().x,
-        rect.center().y - state.size().y / 2.0,
-    );
-    let painter = ui.painter();
-    painter.galley(pos2(inner.left(), top), title_line, INK);
-    painter.galley(pos2(inner.left(), detail_top), detail_line, MUTED);
-    painter.galley(state_at, state, MOSS);
-    if shortened {
-        response.on_hover_text(title);
-    }
-    clicked
-}
-
-fn chapter_list(ui: &mut Ui, reading: &mut Reading, action: &mut Option<Action>) {
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        ui.label(section_title("Mục lục").size(17.0));
-    });
-    ui.add_space(6.0);
-    ui.spacing_mut().item_spacing.y = 2.0;
-    let mut area = ScrollArea::vertical()
-        .id_salt("chapter-list")
-        .auto_shrink([false, false]);
-    if std::mem::take(&mut reading.follow_list) {
-        let row = CHAPTER_ROW + ui.spacing().item_spacing.y;
-        let offset = reading.current as f32 * row - ui.available_height() / 2.0;
-        area = area.vertical_scroll_offset(offset.max(0.0));
-    }
-    area.show_rows(ui, CHAPTER_ROW, reading.book.chapters.len(), |ui, rows| {
-        for index in rows {
-            let title = reading.book.chapters[index].title.as_str();
-            let selected = index == reading.current;
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), CHAPTER_ROW));
-            let response = ui.interact(rect, Id::new(("chapter", index)), Sense::click());
-            response
-                .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, title));
-            if response.gained_focus() {
-                response.scroll_to_me(None);
-            }
-            row_background(ui, &response, rect, true, selected);
-            let inner = rect.shrink2(vec2(14.0, 0.0));
-            let color = if selected { MOSS } else { INK };
-            let font = FontId::proportional(14.5);
-            let line = single_line(ui, title, font, color, inner.width());
-            let shortened = line.elided;
-            let at = pos2(inner.left(), rect.center().y - line.size().y / 2.0);
-            ui.painter().galley(at, line, color);
-            if response.clicked() {
-                *action = Some(Action::Go {
-                    chapter: index,
-                    page: 0,
-                    follow: false,
-                });
-            }
-            if shortened {
-                response.on_hover_text(title);
+    impl Bench {
+        pub fn new(name: &str, endpoint: &str, token: Option<String>) -> Self {
+            let ctx = Context::default();
+            theme::setup(&ctx);
+            let folder = Folder::new(name);
+            let launch = Launch::new(Some(endpoint.into()), token).unwrap();
+            let app = ReaderApp::open(&ctx, launch, None, folder.0.clone());
+            Self {
+                ctx,
+                app,
+                folder,
+                time: 0.0,
             }
         }
-    });
-}
 
-fn configure(ctx: &Context) {
-    ctx.set_fonts(load_fonts());
-    ctx.set_theme(egui::Theme::Light);
-    // Ctrl +/- changes the reading font instead of scaling the whole window.
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
-
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = PAPER;
-    visuals.window_fill = SURFACE;
-    visuals.window_stroke = Stroke::new(1.0_f32, LINE);
-    visuals.extreme_bg_color = SURFACE;
-    visuals.faint_bg_color = HIGHLIGHT;
-    visuals.error_fg_color = DANGER;
-    visuals.hyperlink_color = MOSS;
-    visuals.selection.bg_fill = Color32::from_rgb(0xc8, 0xd6, 0xba);
-    visuals.selection.stroke = Stroke::new(1.5_f32, MOSS);
-    let widgets = &mut visuals.widgets;
-    for widget in [
-        &mut widgets.noninteractive,
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        widget.corner_radius = CONTROL_RADIUS;
-        widget.bg_stroke = Stroke::new(1.0_f32, LINE);
-        widget.fg_stroke = Stroke::new(1.0_f32, INK);
-    }
-    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MOSS);
-    widgets.active.bg_stroke = Stroke::new(1.0_f32, MOSS);
-
-    let animation_time = if animations_enabled() { MOTION } else { 0.0 };
-    ctx.all_styles_mut(|style| {
-        for (text_style, size) in [
-            (TextStyle::Body, 15.0),
-            (TextStyle::Button, 15.0),
-            (TextStyle::Small, 12.0),
-            (TextStyle::Heading, 22.0),
-        ] {
-            style
-                .text_styles
-                .insert(text_style, FontId::proportional(size));
+        pub fn frame(&mut self, events: Vec<Input>) {
+            self.input(events, Vec::new());
         }
-        style.visuals = visuals.clone();
-        style.animation_time = animation_time;
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-    });
-}
 
-fn load_fonts() -> FontDefinitions {
-    let mut fonts = FontDefinitions::default();
-    let directory =
-        PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts");
-    let load = |name: &str| {
-        std::fs::read(directory.join(name))
-            .ok()
-            .map(FontData::from_owned)
-    };
+        pub fn drop_files(&mut self, files: Vec<PathBuf>) {
+            let files = files.into_iter().map(|path| DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            });
+            self.input(Vec::new(), files.collect());
+        }
 
-    // Prefer a Windows system font: egui's bundled font may lack some Vietnamese letters.
-    if let Some(font) = ["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
-        .into_iter()
-        .find_map(load)
-    {
-        fonts.font_data.insert("system".to_owned(), font.into());
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "system".to_owned());
+        fn input(&mut self, events: Vec<Input>, dropped_files: Vec<DroppedFile>) {
+            self.time += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 760.0))),
+                time: Some(self.time),
+                events,
+                dropped_files,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let _ = self.ctx.run(input, |ctx| app.frame(ctx));
+        }
+
+        pub fn frames(&mut self, count: usize) {
+            (0..count).for_each(|_| self.frame(Vec::new()));
+        }
+
+        pub fn press(&mut self, key: Key) {
+            let event = |pressed| Input::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![event(true), event(false)]);
+        }
+
+        pub fn wait(&mut self, what: &str, ready: impl Fn(&ReaderApp) -> bool) {
+            let since = Instant::now();
+            while !ready(&self.app) {
+                assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+                thread::sleep(Duration::from_millis(10));
+                self.frame(Vec::new());
+            }
+        }
     }
 
-    // The family must always exist, even when only the fallback fonts are available.
-    let mut family = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    // Some Georgia versions lack Vietnamese letters, which would mix two typefaces in a word.
-    // Palatino keeps its line gap below the text, so it needs a shift to look centred.
-    if let Some(font) = [
-        ("georgiab.ttf", 0.0),
-        ("palab.ttf", 0.28),
-        ("timesbd.ttf", 0.0),
-    ]
-    .into_iter()
-    .filter_map(|(name, shift)| Some((load(name)?, shift)))
-    .find(|(font, _)| covers_vietnamese(font))
-    .map(|(mut font, shift)| {
-        font.tweak.y_offset_factor = shift;
-        font
-    }) {
-        fonts.font_data.insert("display".to_owned(), font.into());
-        family.insert(0, "display".to_owned());
+    #[test]
+    fn a_local_book_can_be_read_with_the_keyboard_in_every_theme() {
+        // Nothing listens on this port.
+        let mut bench = Bench::new("reading", "http://127.0.0.1:9/api", None);
+        let book = epub::parse(epub::tests::sample()).unwrap();
+        bench.app.local.push(Arc::new(book));
+        bench.wait("the error is shown", |app| app.library.error.is_some());
+        let ctx = bench.ctx.clone();
+        bench.app.read_local(&ctx, 0);
+        bench.frames(3);
+        assert_eq!(bench.app.reading.as_ref().unwrap().scroll().0, 0.0);
+
+        bench.press(Key::Space);
+        bench.frames(90);
+        let (offset, bottom, anchor) = bench.app.reading.as_ref().unwrap().scroll();
+        assert!(offset > 300.0 && anchor > 100, "{offset} {anchor}");
+        // A larger font keeps the same words at the top.
+        bench.app.preferences.font_size = 28;
+        bench.frames(3);
+        let (offset_now, bottom_now, anchor_now) = bench.app.reading.as_ref().unwrap().scroll();
+        assert!(offset_now > offset && bottom_now > bottom);
+        assert_eq!(anchor_now, anchor);
+
+        bench.press(Key::End);
+        bench.frames(120);
+        let (offset, bottom, _) = bench.app.reading.as_ref().unwrap().scroll();
+        assert!((offset - bottom).abs() < 2.0, "{offset} {bottom}");
+        bench.press(Key::ArrowRight);
+        bench.frames(3);
+        assert_eq!(bench.app.reading.as_ref().unwrap().current, 1);
+
+        for panel in [Panel::Contents, Panel::Bookmarks, Panel::Look, Panel::Voice] {
+            bench.app.panel = Some(panel);
+            bench.frames(20);
+            assert!(bench.app.panel.is_some());
+            bench.press(Key::Escape);
+            assert!(bench.app.panel.is_none());
+            bench.frames(20);
+        }
+        for _ in THEMES {
+            let before = bench.app.preferences.theme.clone();
+            bench.press(Key::D);
+            bench.frames(2);
+            assert_ne!(bench.app.preferences.theme, before);
+        }
+        bench.press(Key::F);
+        assert!(bench.app.focus_mode);
+        bench.press(Key::Escape);
+        assert!(!bench.app.focus_mode);
+        bench.press(Key::Escape);
+        assert!(bench.app.view == View::Library);
+        for view in [View::Offline, View::Account, View::Library] {
+            bench.app.show(&ctx, view);
+            bench.frames(3);
+        }
+        // Changes survive a restart although the API was never reachable.
+        bench.frames(60);
+        let saved = Store::open(&bench.folder.0, ADMIN);
+        assert_eq!(saved.state.pending["fontSize"], 28);
     }
-    fonts.families.insert(display(), family);
-    fonts
-}
-
-fn covers_vietnamese(font: &FontData) -> bool {
-    const LETTERS: &str = "ảãạấầẩẫậắằẳẵặẻẽẹếềểễệỉĩịỏõọốồổỗộớờởỡợủũụứừửữựỳỷỹỵđĐƠƯẤẾỐỚỨ";
-    let mut probe = FontDefinitions::empty();
-    probe
-        .font_data
-        .insert("probe".to_owned(), font.clone().into());
-    probe
-        .families
-        .insert(FontFamily::Proportional, vec!["probe".to_owned()]);
-    Fonts::new(1.0, 2048, probe).has_glyphs(&FontId::proportional(16.0), LETTERS)
-}
-
-/// Follows the Windows "Animation effects" accessibility setting.
-#[cfg(windows)]
-fn animations_enabled() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SystemParametersInfoW(
-            action: u32,
-            parameter: u32,
-            value: *mut std::ffi::c_void,
-            flags: u32,
-        ) -> i32;
-    }
-    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-    let mut enabled: i32 = 1;
-    // SAFETY: this query writes one BOOL (i32) to `value`, which outlives the call.
-    let succeeded = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut enabled as *mut i32).cast(),
-            0,
-        )
-    };
-    succeeded == 0 || enabled != 0
-}
-
-#[cfg(not(windows))]
-fn animations_enabled() -> bool {
-    true
 }
