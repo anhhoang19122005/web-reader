@@ -25,6 +25,7 @@ Novel Reader is a two-tier app: a Go backend (`go-api/`) and a Next.js 16 fronte
 .\reader.ps1 -Restart -Publish   # after backend changes
 .\reader.ps1 -Tunnel             # API + tunnel without redeploying
 .\reader.ps1 -Restart -SelfHost -Domain  # web on this machine at READER_DOMAIN (named tunnel `novel-reader`, password kept)
+.\reader-desktop.ps1            # build + open the Rust desktop app (`desktop/`); calls `reader.ps1 -Desktop` for the local API
 .\reader.ps1 -Stop               # stop tunnel, self-hosted web, API and VieNeu (not the dev windows)
 ```
 

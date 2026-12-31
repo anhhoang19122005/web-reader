@@ -9,6 +9,7 @@
 #   .\reader.ps1 -Restart -SelfHost -Domain      Như trên nhưng dùng tên miền Cloudflare của bạn (READER_DOMAIN trong .env), có mật khẩu
 #   .\reader.ps1 -SelfHost -Domain -DomainTunnelName <tên> -Unattended   Khởi động khi đăng nhập Windows bằng tunnel đã chọn
 # READER_DOMAIN_TUNNEL_NAME trong .env giữ tên tunnel cố định khi chạy -SelfHost -Domain.
+#   .\reader.ps1 -Desktop            Chỉ bật Go API trên máy cho Reader Desktop (reader-desktop.ps1 gọi, không hỏi giọng đọc)
 #   .\reader.ps1 -Stop               Dừng tunnel, API và web (kể cả dev local), Piper và VieNeu của Reader
 #   .\reader.ps1 -LocalVoiceDevice Cpu|Gpu|Auto   Chọn thiết bị cho giọng VieNeu local (GPU cần NVIDIA CUDA)
 # Khi mở trực tiếp, chọn giọng local và thiết bị VieNeu trong terminal. Không bấm phím trong 5 giây thì dùng mặc định.
@@ -25,6 +26,7 @@ param(
     [switch]$Domain,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$DomainTunnelName = 'novel-reader',
     [switch]$Unattended,
+    [switch]$Desktop,
     [switch]$Stop,
     [ValidateRange(1, 65535)][int]$Port = 8083,
     # Nội bộ: dọn binary/log cũ của chế độ tunnel (tests/cleanup-reader-home.Tests.ps1 gọi trực tiếp).
@@ -72,6 +74,7 @@ if ($ZeroTrust) {
     $SelfHost = $true
 }
 if ($PSBoundParameters.ContainsKey('DomainTunnelName') -and -not $Domain) { throw '-DomainTunnelName cần -Domain.' }
+if ($Desktop -and ($Publish -or $Tunnel -or $SelfHost -or $Restart)) { throw '-Desktop không dùng chung với chế độ khác.' }
 if ($Unattended -and -not $SelfHost) { throw '-Unattended cần chế độ self-host.' }
 
 # Mỗi dòng ghi lại tiến độ theo số bước đã xong để đọc được cùng log của winget, npm và uv.
@@ -592,7 +595,7 @@ Update-Path
 $envFile = Join-Path $root '.env'
 Write-Step 'Kiểm tra cấu hình .env'
 if (-not (Test-Path -LiteralPath $envFile) -and (-not $ZeroTrust -or [string]::IsNullOrWhiteSpace($env:MONGODB_URI))) {
-    if ($Unattended) { throw 'Cần cấu hình .env trước khi khởi động tự động.' }
+    if ($Unattended -or $Desktop) { throw 'Cần cấu hình .env trước khi khởi động tự động.' }
     # Máy mới: tạo .env từ mẫu; chỉ MONGODB_URI là bí mật bắt buộc phải do bạn nhập.
     $example = Join-Path $root '.env.example'
     if (-not (Test-Path -LiteralPath $example)) { throw 'Thiếu cả .env lẫn .env.example.' }
@@ -624,6 +627,7 @@ if ($Domain -or $ZeroTrust) {
     if ($env:READER_DOMAIN -notmatch '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$') { throw "READER_DOMAIN không hợp lệ: '$($env:READER_DOMAIN)'. Chỉ ghi tên, không có https:// hay dấu /." }
     if ($askDomain -and (Test-Path -LiteralPath $envFile)) { Add-Content -LiteralPath $envFile -Value "`nREADER_DOMAIN=$($env:READER_DOMAIN)" -Encoding utf8 }
 }
+$sharedToken = if ($env:API_ACCESS_TOKEN) { $env:API_ACCESS_TOKEN } else { $env:READER_ACCESS_TOKEN }
 $credentials = Resolve-ReaderCredentials (Join-Path $work 'credentials.json') -RequireShared:$ZeroTrust
 $env:READER_ACCESS_TOKEN = $credentials.apiToken
 $env:API_ACCESS_TOKEN = $credentials.apiToken
@@ -642,8 +646,8 @@ $localVoices = @(
     @{ Id = 'local-ngocngan-kechuyen'; Label = 'Ngọc Ngạn · Piper' }
 )
 $defaultLocalVoices = @($localVoices | Where-Object { $_.Id -like 'vieneu-*' -and $env:VIENEU_ENABLED -ne 'false' } | ForEach-Object { $_.Id })
-$selectedLocalVoices = $defaultLocalVoices
-if (-not $Unattended -and [Environment]::UserInteractive) {
+$selectedLocalVoices = if ($Desktop) { @() } else { $defaultLocalVoices }
+if (-not $Unattended -and -not $Desktop -and [Environment]::UserInteractive) {
     if ([Console]::IsInputRedirected) {
         Write-Host 'Đầu vào terminal đang chuyển hướng. Dùng lựa chọn giọng local mặc định.'
     } else {
@@ -678,7 +682,7 @@ $env:READER_LOCAL_VOICE_IDS = if ($selectedLocalVoices.Count) { $selectedLocalVo
 
 $env:NEXT_PUBLIC_API_BASE_URL = '/api'
 
-if (-not ($Tunnel -or $Publish -or $SelfHost)) {
+if (-not ($Tunnel -or $Publish -or $SelfHost -or $Desktop)) {
     # --- Dev: Go API + Next.js, mỗi cái một cửa sổ (kế thừa biến môi trường ở trên) ---
     $listener = Get-NetTCPConnection -LocalPort 8081 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($listener) {
@@ -720,14 +724,26 @@ if ($ZeroTrust -and -not $PSBoundParameters.ContainsKey('Port') -and (Test-Path 
     $savedPort = (Get-Content -LiteralPath (Join-Path $work 'web-state.json') -Raw | ConvertFrom-Json).apiPort
     if ($savedPort -ge 1 -and $savedPort -le 65535) { $Port = [int]$savedPort }
 }
-if (-not ($ZeroTrust -or $Unattended)) { @('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8 }
+if (-not ($ZeroTrust -or $Unattended -or $Desktop)) { @('Website: https://web-reader-six.vercel.app', 'Username: reader', "Password: $($env:READER_WEB_PASSWORD)") | Set-Content -LiteralPath (Join-Path $work 'login.txt') -Encoding utf8 }
+if ($Desktop) {
+    # Dùng lại API Reader đang chạy (dev, tunnel hoặc self-host), kể cả khi cổng hoặc token khác mặc định.
+    $webStateFile = Join-Path $work 'web-state.json'
+    $ports = @($Port, 8081, $(if (Test-Path -LiteralPath $webStateFile) { (Get-Content -LiteralPath $webStateFile -Raw | ConvertFrom-Json).apiPort }))
+    $running = foreach ($candidate in ($ports | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Get-NetTCPConnection -LocalPort $candidate -State Listen -ErrorAction SilentlyContinue)) { continue }
+        foreach ($token in @($credentials.apiToken, $sharedToken) | Where-Object { $_ }) {
+            if (Test-ApiHealth "http://127.0.0.1:$candidate" @{ 'X-Reader-Token' = $token }) { @{ Port = $candidate; Token = $token } }
+        }
+    }
+    if ($running) { $Port = @($running)[0].Port; $credentials.apiToken = @($running)[0].Token }
+}
 $env:PORT = [string]$Port
 $localApiUrl = "http://127.0.0.1:$Port"
 $headers = @{ 'X-Reader-Token' = $credentials.apiToken }
 $apiHealth = try { Invoke-RestMethod "$localApiUrl/api/health" -Headers $headers -TimeoutSec 2 } catch { $null }
 $healthy = $apiHealth.status -eq 'UP'
 $reloadForVoice = ($LocalVoiceDevice -ne 'Auto' -and $env:VIENEU_API_URL) -or $apiHealth.localVoiceSelection -cne $env:READER_LOCAL_VOICE_IDS
-if (($Restart -or $reloadForVoice) -and $healthy) {
+if (($Restart -or ($reloadForVoice -and -not $Desktop)) -and $healthy) {
     $pidPath = Join-Path $work 'api.pid'
     if (-not (Test-Path -LiteralPath $pidPath)) { throw 'Không tìm thấy PID của API do script quản lý.' }
     $managedPid = [int](Get-Content -LiteralPath $pidPath)
@@ -752,6 +768,14 @@ if (-not $healthy) {
         if (-not $healthy -and $api.HasExited) { throw 'API không khởi động được. Xem .reader-deploy/api.stderr.log.' }
     }
     if (-not $healthy) { throw 'API chưa sẵn sàng. Xem .reader-deploy/api.stderr.log.' }
+}
+
+if ($Desktop) {
+    # reader-desktop.ps1 chạy cùng process nên đọc được hai biến này; token không nằm trên dòng lệnh.
+    $env:READER_DESKTOP_API_ENDPOINT = "$localApiUrl/api"
+    $env:READER_DESKTOP_API_TOKEN = $credentials.apiToken
+    Stop-Step
+    return
 }
 
 if ($SelfHost) {

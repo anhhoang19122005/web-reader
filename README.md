@@ -42,12 +42,30 @@ Bản này dùng Go 1.27.5 và Next.js 16.5.3. Launcher ghim VieNeu 3.8.7 cho l�
 Mở lại Reader để nạp bản Go và web mới. Với Vercel, chạy `.\reader.ps1 -Restart -Publish`.
 Với tên miền tự host, chạy `.\reader.ps1 -Restart -SelfHost -Domain`.
 
+### Reader Desktop trên Windows
+
+Mở `reader.cmd` và chọn **8 Desktop**. Đây là ứng dụng Rust native cho Windows x64,
+có thể đọc EPUB trên máy khi offline. Launcher tự bật Go API trên máy (hoặc dùng lại
+API Reader đang chạy) và mở ứng dụng với thư viện đã kết nối, không cần đăng nhập.
+Nếu API không chạy được, ví dụ khi mất mạng, ứng dụng vẫn mở để đọc EPUB. API tiếp tục
+chạy sau khi đóng ứng dụng; dừng bằng `reader.cmd 9`.
+
+Lần build đầu cần Internet, WinGet và quyền cài công cụ C++ nếu máy chưa có.
+Launcher cài Rustup, MSVC và Windows SDK còn thiếu. Có thể build riêng bằng:
+
+```powershell
+.\reader-desktop.ps1 -BuildOnly
+```
+
+File chạy nằm tại `desktop\target\x86_64-pc-windows-msvc\release\reader-desktop.exe`.
+Chạy trực tiếp file `.exe` thì chỉ đọc được EPUB trên máy; thư viện Reader cần mở qua mục 8.
+
 ### Dùng connector Cloudflare Zero Trust đã cài
 
 Trong Cloudflare Zero Trust, kiểm tra connector của máy đã tham gia đúng tunnel
 và route của hostname dùng service `http://127.0.0.1:3100`. Đặt `READER_DOMAIN`
 trong `.env`, ví dụ `READER_DOMAIN=reader.example.com`. Mở `reader.cmd` và chọn
-**8 Zero Trust**, hoặc chạy từ thư mục gốc:
+**7 Zero Trust**, hoặc chạy từ thư mục gốc:
 
 ```powershell
 .\reader.ps1 -Restart -ZeroTrust
@@ -55,14 +73,14 @@ trong `.env`, ví dụ `READER_DOMAIN=reader.example.com`. Mở `reader.cmd` và
 
 Mở địa chỉ `https://<READER_DOMAIN>/library` do launcher in ra. Go API và Next.js
 chạy trên máy này, còn `127.0.0.1:3100` là địa chỉ nội bộ để connector lấy nội dung.
-Dịch vụ `Cloudflared` đã cài vẫn chạy sau khi dùng `reader.cmd 7` để dừng Reader.
+Dịch vụ `Cloudflared` đã cài vẫn chạy sau khi dùng `reader.cmd 9` để dừng Reader.
 
 Nếu hai máy cùng nhận truy cập, dùng cùng MongoDB database và kho tệp dùng chung
 (ví dụ `STORAGE_PROVIDER=supabase` và cùng bucket). Cấp cùng `READER_ACCESS_TOKEN`
 và `READER_WEB_PASSWORD` bằng biến môi trường hoặc `.env` trên cả hai máy để phiên
 đăng nhập hoạt động xuyên suốt. `READER_ACCESS_TOKEN` là khóa của Reader, còn token
 tunnel chỉ dùng để cài connector Cloudflare. Giữ các khóa này riêng.
-Nếu đã chạy API với token khác, dừng Reader bằng `reader.cmd 7` trước khi chạy lại.
+Nếu đã chạy API với token khác, dừng Reader bằng `reader.cmd 9` trước khi chạy lại.
 
 ### Tài khoản và đồng bộ dữ liệu
 
